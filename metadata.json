@@ -1,0 +1,6 @@
+{
+  "name": "StudyTV",
+  "description": "A Fire Stick and TV optimized web browser with a built-in PDF viewer and side-by-side mode for watching Next Toppers lectures and reading study notes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
