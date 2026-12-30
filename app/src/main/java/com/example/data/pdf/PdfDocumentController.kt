@@ -8,7 +8,6 @@ import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import android.util.Base64
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -176,7 +175,7 @@ class PdfDocumentController(
                         // Fall back cleanly if skip was short
                     }
                     FileOutputStream(staged).use { output ->
-                        input.copyTo(output, bufferSize = 16 * 1024)
+                        input.copyTo(output, bufferSize = 64 * 1024)
                         output.flush()
                         runCatching { output.fd.sync() }
                     }
@@ -205,7 +204,7 @@ class PdfDocumentController(
 
         inputStream.use { input ->
             FileOutputStream(temp).use { output ->
-                val buf = ByteArray(16 * 1024)
+                val buf = ByteArray(64 * 1024)
                 while (true) {
                     val count = input.read(buf)
                     if (count == -1) break
@@ -244,8 +243,8 @@ class PdfDocumentController(
                         output.write(buf, 0, count)
                         totalWritten += count
                     }
-                    if (totalWritten > 150L * 1024L * 1024L) {
-                        throw IllegalStateException("PDF exceeds 150 MB limit.")
+                    if (totalWritten > 200L * 1024L * 1024L) {
+                        throw IllegalStateException("PDF exceeds 200 MB limit.")
                     }
                 }
                 output.flush()
@@ -273,16 +272,6 @@ class PdfDocumentController(
             }
         }
     }
-
-    suspend fun readFileBase64(localPath: String, maxBytes: Long = 24L * 1024L * 1024L): String? =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val file = File(localPath)
-                if (!file.exists() || file.length() <= 0L || file.length() > maxBytes) return@runCatching null
-                val bytes = file.readBytes()
-                Base64.encodeToString(bytes, Base64.NO_WRAP)
-            }.getOrNull()
-        }
 
     suspend fun renderPage(
         pageIndex: Int,

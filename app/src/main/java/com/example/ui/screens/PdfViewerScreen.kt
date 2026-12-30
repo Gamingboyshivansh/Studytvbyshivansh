@@ -6,6 +6,8 @@ import android.os.Build
 import android.view.KeyEvent
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -96,7 +98,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+import java.io.RandomAccessFile
 import java.net.URLEncoder
+import java.util.UUID
 import com.example.R
 import com.example.data.local.PdfNoteEntity
 import com.example.data.pdf.PdfDocumentController
@@ -284,7 +292,6 @@ fun StudyPdfViewerPane(
         is PdfViewerUiState.WebFallback -> {
             PdfWebFallbackPane(
                 state = state,
-                pdfController = pdfController,
                 showSplitButton = showSplitButton,
                 isSplitActive = isSplitActive,
                 onCycleReadingMode = onCycleReadingMode,
@@ -842,7 +849,6 @@ private fun PdfEmptyState(
 @Composable
 private fun PdfWebFallbackPane(
     state: PdfViewerUiState.WebFallback,
-    pdfController: PdfDocumentController,
     showSplitButton: Boolean,
     isSplitActive: Boolean,
     onCycleReadingMode: () -> Unit,
@@ -855,7 +861,9 @@ private fun PdfWebFallbackPane(
     var usePdfJsLocal by remember(state.localFilePath, state.remoteUrl) {
         mutableStateOf(state.remoteUrl.isNullOrBlank())
     }
-    var localTooLargeError by remember { mutableStateOf<String?>(null) }
+    // Unique unguessable token per opened file so shouldInterceptRequest serves only this one file
+    val sessionToken = remember(state.localFilePath) { UUID.randomUUID().toString() }
+    val virtualPdfUrl = remember(sessionToken) { "https://studytv-local.invalid/pdf/$sessionToken.pdf" }
 
     val filterCss = remember(state.readingMode) {
         when (state.readingMode) {
@@ -871,28 +879,6 @@ private fun PdfWebFallbackPane(
             "(function(){var el=document.getElementById('pages')||document.body;if(el)el.style.filter='$filterCss';})();",
             null,
         )
-    }
-
-    LaunchedEffect(usePdfJsLocal, state.localFilePath, webViewRef, isLoading) {
-        if (!usePdfJsLocal || isLoading) return@LaunchedEffect
-        val wv = webViewRef ?: return@LaunchedEffect
-        val b64 = pdfController.readFileBase64(state.localFilePath)
-        if (b64 == null) {
-            localTooLargeError = "This local PDF is over 24 MB for Compatibility Reader. Try opening it from its web link."
-            return@LaunchedEffect
-        }
-        localTooLargeError = null
-        // Reset buffer then inject in safe 128 KB chunks to stay well under JS bridge limits
-        wv.evaluateJavascript("window._pdfChunks=[];", null)
-        val chunkSize = 128 * 1024
-        var offset = 0
-        while (offset < b64.length) {
-            val end = minOf(offset + chunkSize, b64.length)
-            val chunk = b64.substring(offset, end)
-            wv.evaluateJavascript("window._pdfChunks.push('$chunk');", null)
-            offset = end
-        }
-        wv.evaluateJavascript("if(window.renderInjectedPdf)window.renderInjectedPdf();", null)
     }
 
     Column(
@@ -1030,6 +1016,31 @@ private fun PdfWebFallbackPane(
                                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             }
                             webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                ): WebResourceResponse? {
+                                    val reqUrl = request?.url ?: return null
+                                    if (!reqUrl.host.equals("studytv-local.invalid", ignoreCase = true)) {
+                                        return null
+                                    }
+                                    val expectedPath = "/pdf/$sessionToken.pdf"
+                                    if (!reqUrl.scheme.equals("https", ignoreCase = true) || reqUrl.path != expectedPath) {
+                                        return WebResourceResponse(
+                                            "text/plain",
+                                            "UTF-8",
+                                            404,
+                                            "Not Found",
+                                            mapOf("Cache-Control" to "no-store"),
+                                            ByteArrayInputStream(ByteArray(0)),
+                                        )
+                                    }
+                                    return serveLocalPdfWithRange(
+                                        filePath = state.localFilePath,
+                                        request = request,
+                                    )
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     isLoading = false
                                 }
@@ -1049,7 +1060,10 @@ private fun PdfWebFallbackPane(
                             } else {
                                 loadDataWithBaseURL(
                                     "https://cdnjs.cloudflare.com/",
-                                    buildLocalPdfJsHtml(),
+                                    buildLocalPdfJsHtml(
+                                        pdfUrl = virtualPdfUrl,
+                                        sizeLabel = UrlUtils.formatBytes(state.note.fileSizeBytes),
+                                    ),
                                     "text/html",
                                     "UTF-8",
                                     null,
@@ -1069,81 +1083,361 @@ private fun PdfWebFallbackPane(
                     },
                 )
             }
-
-            localTooLargeError?.let { msg ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background.copy(alpha = 0.94f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(24.dp),
-                    )
-                }
-            }
         }
     }
 }
 
-private fun buildLocalPdfJsHtml(): String = """
+private const val LOCAL_PDF_CORS_ORIGIN = "https://cdnjs.cloudflare.com"
+private val RANGE_HEADER_REGEX = Regex("^bytes=(\\d*)-(\\d*)$", RegexOption.IGNORE_CASE)
+
+/**
+ * Streams a single verified local PDF file to WebView's PDF.js engine with full HTTP Range
+ * (206 Partial Content) support. Uses constant memory even for 100-200 MB PDFs and keeps
+ * allowFileAccess/allowContentAccess disabled.
+ */
+private fun serveLocalPdfWithRange(
+    filePath: String,
+    request: WebResourceRequest,
+): WebResourceResponse {
+    val corsHeaders = mapOf(
+        "Access-Control-Allow-Origin" to LOCAL_PDF_CORS_ORIGIN,
+        "Access-Control-Allow-Methods" to "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers" to "Range, Content-Type",
+        "Access-Control-Expose-Headers" to "Accept-Ranges, Content-Range, Content-Length",
+        "Access-Control-Max-Age" to "600",
+        "Cache-Control" to "no-store",
+    )
+
+    if (request.method.equals("OPTIONS", ignoreCase = true)) {
+        return WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            200,
+            "OK",
+            corsHeaders,
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+
+    val file = File(filePath)
+    if (!file.exists() || !file.isFile || !file.canRead()) {
+        return WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            404,
+            "Not Found",
+            corsHeaders,
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+
+    val fileLength = file.length()
+    if (fileLength <= 0L) {
+        return WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            404,
+            "Empty File",
+            corsHeaders,
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+
+    if (request.method.equals("HEAD", ignoreCase = true)) {
+        val headHeaders = corsHeaders + mapOf(
+            "Accept-Ranges" to "bytes",
+            "Content-Length" to fileLength.toString(),
+        )
+        return WebResourceResponse(
+            "application/pdf",
+            null,
+            200,
+            "OK",
+            headHeaders,
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+
+    val rangeHeader = request.requestHeaders?.entries
+        ?.firstOrNull { it.key.equals("Range", ignoreCase = true) }
+        ?.value
+        ?.trim()
+
+    if (!rangeHeader.isNullOrEmpty()) {
+        val match = RANGE_HEADER_REGEX.matchEntire(rangeHeader)
+        if (match != null) {
+            val startStr = match.groupValues[1]
+            val endStr = match.groupValues[2]
+            val start: Long
+            val end: Long
+            if (startStr.isEmpty() && endStr.isNotEmpty()) {
+                val suffixLen = endStr.toLongOrNull() ?: 0L
+                start = (fileLength - suffixLen).coerceAtLeast(0L)
+                end = fileLength - 1L
+            } else {
+                start = startStr.toLongOrNull() ?: 0L
+                end = (endStr.toLongOrNull() ?: (fileLength - 1L)).coerceAtMost(fileLength - 1L)
+            }
+
+            if (start in 0 until fileLength && start <= end) {
+                val contentLength = end - start + 1L
+                val rangeHeaders = corsHeaders + mapOf(
+                    "Accept-Ranges" to "bytes",
+                    "Content-Range" to "bytes $start-$end/$fileLength",
+                    "Content-Length" to contentLength.toString(),
+                )
+                return runCatching {
+                    WebResourceResponse(
+                        "application/pdf",
+                        null,
+                        206,
+                        "Partial Content",
+                        rangeHeaders,
+                        BoundedFileInputStream(file, start, contentLength),
+                    )
+                }.getOrElse {
+                    WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        500,
+                        "Read Error",
+                        corsHeaders,
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
+            }
+            return WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                416,
+                "Range Not Satisfiable",
+                corsHeaders + ("Content-Range" to "bytes */$fileLength"),
+                ByteArrayInputStream(ByteArray(0)),
+            )
+        }
+    }
+
+    val okHeaders = corsHeaders + mapOf(
+        "Accept-Ranges" to "bytes",
+        "Content-Length" to fileLength.toString(),
+    )
+    return runCatching {
+        WebResourceResponse(
+            "application/pdf",
+            null,
+            200,
+            "OK",
+            okHeaders,
+            FileInputStream(file),
+        )
+    }.getOrElse {
+        WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            500,
+            "Read Error",
+            corsHeaders,
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+}
+
+private class BoundedFileInputStream(
+    file: File,
+    startOffset: Long,
+    length: Long,
+) : InputStream() {
+    private val raf = RandomAccessFile(file, "r").apply { seek(startOffset) }
+    private var remaining = length
+
+    override fun read(): Int {
+        if (remaining <= 0L) return -1
+        val b = raf.read()
+        if (b >= 0) remaining -= 1L
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (remaining <= 0L) return -1
+        val toRead = minOf(len.toLong(), remaining).toInt()
+        val count = raf.read(b, off, toRead)
+        if (count > 0) remaining -= count.toLong()
+        return count
+    }
+
+    override fun available(): Int = minOf(remaining, Int.MAX_VALUE.toLong()).toInt()
+
+    override fun close() {
+        runCatching { raf.close() }
+    }
+}
+
+private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
+    val safeSize = sizeLabel.replace(Regex("[^0-9A-Za-z .]"), "")
+    return """
 <!doctype html>
 <html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=yes"/>
 <style>
-  html,body{margin:0;padding:8px;background:#0E1320;color:#F1F5F9;font-family:sans-serif;}
-  #status{text-align:center;padding:18px;font-size:14px;color:#94A3B8;}
-  #pages{display:flex;flex-direction:column;align-items:center;gap:12px;}
-  canvas{max-width:100%;height:auto;border-radius:6px;background:#ffffff;box-shadow:0 6px 20px rgba(0,0,0,0.4);}
+  html,body{margin:0;padding:0;background:#0E1320;color:#F1F5F9;font-family:sans-serif;}
+  #topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:center;gap:10px;padding:8px 12px;background:rgba(14,19,32,0.92);border-bottom:1px solid #1E293B;font-size:13px;color:#CBD5E1;}
+  #topbar button{background:#1E293B;color:#F1F5F9;border:1px solid #334155;border-radius:8px;padding:6px 12px;font-size:13px;}
+  #pages{display:flex;flex-direction:column;align-items:center;gap:12px;padding:10px 8px 32px;}
+  .page-slot{position:relative;display:flex;align-items:center;justify-content:center;background:#161E31;border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,0.4);overflow:hidden;color:#64748B;font-size:13px;}
+  .page-slot canvas{display:block;width:100%;height:100%;background:#ffffff;}
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
 <body>
-<div id="status">Loading PDF pages...</div>
+<div id="topbar">
+  <button id="prevBtn" type="button">Prev</button>
+  <span id="status">Loading PDF ($safeSize)...</span>
+  <button id="nextBtn" type="button">Next</button>
+</div>
 <div id="pages"></div>
 <script>
-  window._pdfChunks = window._pdfChunks || [];
-  window.renderInjectedPdf = async function() {
+  (async function() {
     var status = document.getElementById('status');
     var container = document.getElementById('pages');
+    var prevBtn = document.getElementById('prevBtn');
+    var nextBtn = document.getElementById('nextBtn');
+    var pdfUrl = '$pdfUrl';
+    var currentPage = 1;
+    var totalPages = 0;
+    var pdfDoc = null;
+    var slots = [];
+    var renderTasks = {};
+    var renderedSet = {};
+
+    function updateStatus() {
+      if (totalPages > 0) {
+        status.textContent = 'Page ' + currentPage + ' / ' + totalPages + '  •  $safeSize';
+      }
+    }
+
+    function jumpTo(pageNum) {
+      if (!totalPages) return;
+      var target = Math.max(1, Math.min(totalPages, pageNum));
+      currentPage = target;
+      updateStatus();
+      var el = slots[target - 1];
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    prevBtn.addEventListener('click', function() { jumpTo(currentPage - 1); });
+    nextBtn.addEventListener('click', function() { jumpTo(currentPage + 1); });
+
+    async function renderSlot(pageNum) {
+      if (!pdfDoc || renderedSet[pageNum] || renderTasks[pageNum]) return;
+      var slot = slots[pageNum - 1];
+      if (!slot) return;
+      try {
+        var page = await pdfDoc.getPage(pageNum);
+        var maxWidth = Math.max(320, window.innerWidth - 20);
+        var vp1 = page.getViewport({ scale: 1 });
+        var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+        var cssScale = Math.min(2.0, maxWidth / vp1.width);
+        var cssW = Math.round(vp1.width * cssScale);
+        var cssH = Math.round(vp1.height * cssScale);
+        slot.style.width = cssW + 'px';
+        slot.style.height = cssH + 'px';
+        var vp = page.getViewport({ scale: cssScale * dpr });
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.round(vp.width);
+        canvas.height = Math.round(vp.height);
+        var task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
+        renderTasks[pageNum] = task;
+        await task.promise;
+        delete renderTasks[pageNum];
+        slot.innerHTML = '';
+        slot.appendChild(canvas);
+        renderedSet[pageNum] = true;
+      } catch (err) {
+        delete renderTasks[pageNum];
+      }
+    }
+
+    function recycleFarPages(centerPage) {
+      var keepDistance = 5;
+      for (var p = 1; p <= totalPages; p++) {
+        if (Math.abs(p - centerPage) > keepDistance) {
+          if (renderTasks[p]) {
+            try { renderTasks[p].cancel(); } catch (_) {}
+            delete renderTasks[p];
+          }
+          if (renderedSet[p]) {
+            var slot = slots[p - 1];
+            if (slot) {
+              var c = slot.querySelector('canvas');
+              if (c) { c.width = 0; c.height = 0; }
+              slot.textContent = 'Page ' + p;
+            }
+            delete renderedSet[p];
+          }
+        }
+      }
+    }
+
     try {
       if (typeof pdfjsLib === 'undefined') {
         status.textContent = 'PDF reader engine needs internet once to load.';
         return;
       }
       pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-      var b64 = (window._pdfChunks || []).join('');
-      window._pdfChunks = [];
-      var raw = atob(b64);
-      var bytes = new Uint8Array(raw.length);
-      for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-      var doc = await pdfjsLib.getDocument({data: bytes}).promise;
-      status.textContent = doc.numPages + ' pages';
+      var loadingTask = pdfjsLib.getDocument({
+        url: pdfUrl,
+        rangeChunkSize: 524288,
+        disableAutoFetch: true,
+        disableStream: true,
+      });
+      pdfDoc = await loadingTask.promise;
+      totalPages = pdfDoc.numPages;
+
+      var firstPage = await pdfDoc.getPage(1);
+      var maxWidth = Math.max(320, window.innerWidth - 20);
+      var vpFirst = firstPage.getViewport({ scale: 1 });
+      var estW = Math.round(maxWidth);
+      var estH = Math.round((vpFirst.height / Math.max(1, vpFirst.width)) * estW);
+
       container.innerHTML = '';
-      var maxWidth = Math.max(360, window.innerWidth - 20);
-      for (var p = 1; p <= doc.numPages; p++) {
-        var page = await doc.getPage(p);
-        var vp1 = page.getViewport({scale: 1});
-        var scale = Math.min(2.0, maxWidth / vp1.width);
-        var vp = page.getViewport({scale: scale});
-        var c = document.createElement('canvas');
-        c.width = vp.width;
-        c.height = vp.height;
-        container.appendChild(c);
-        await page.render({canvasContext: c.getContext('2d'), viewport: vp}).promise;
+      for (var i = 1; i <= totalPages; i++) {
+        var slot = document.createElement('div');
+        slot.className = 'page-slot';
+        slot.dataset.page = String(i);
+        slot.style.width = estW + 'px';
+        slot.style.height = estH + 'px';
+        slot.textContent = 'Page ' + i;
+        container.appendChild(slot);
+        slots.push(slot);
       }
+
+      updateStatus();
+
+      var observer = new IntersectionObserver(function(entries) {
+        entries.forEach(function(entry) {
+          if (entry.isIntersecting) {
+            var p = parseInt(entry.target.dataset.page, 10);
+            currentPage = p;
+            updateStatus();
+            renderSlot(p);
+            if (p + 1 <= totalPages) renderSlot(p + 1);
+            recycleFarPages(p);
+          }
+        });
+      }, { rootMargin: '700px 0px' });
+
+      slots.forEach(function(s) { observer.observe(s); });
+      await renderSlot(1);
+      if (totalPages >= 2) renderSlot(2);
     } catch (e) {
       status.textContent = 'Could not render PDF: ' + (e && e.message ? e.message : e);
     }
-  };
+  })();
 </script>
 </body>
 </html>
 """.trimIndent()
+}
 

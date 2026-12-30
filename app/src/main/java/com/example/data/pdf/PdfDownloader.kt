@@ -29,7 +29,7 @@ class PdfDownloader(
         .followSslRedirects(true)
         .build()
 
-    private val maxFileBytes = 150L * 1024L * 1024L // 150 MB safety cap
+    private val maxFileBytes = 200L * 1024L * 1024L // 200 MB safety cap
 
     companion object {
         const val DOWNLOAD_TTL_MS: Long = 48L * 60L * 60L * 1000L // 48 hours
@@ -191,7 +191,7 @@ class PdfDownloader(
                     ?: throw IllegalStateException("Empty response from server.")
                 val totalBytes = body.contentLength()
                 if (totalBytes > maxFileBytes) {
-                    throw IllegalStateException("PDF exceeds 150 MB limit.")
+                    throw IllegalStateException("PDF exceeds 200 MB limit.")
                 }
 
                 val cdHeader = contentDisposition ?: response.header("Content-Disposition")
@@ -217,7 +217,7 @@ class PdfDownloader(
 
                 body.byteStream().use { input ->
                     FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(16 * 1024)
+                        val buffer = ByteArray(64 * 1024)
                         while (true) {
                             val count = input.read(buffer)
                             if (count == -1) break
@@ -248,7 +248,7 @@ class PdfDownloader(
                             } else {
                                 bytesReadTotal += count
                                 if (bytesReadTotal > maxFileBytes) {
-                                    throw IllegalStateException("PDF exceeds 150 MB limit.")
+                                    throw IllegalStateException("PDF exceeds 200 MB limit.")
                                 }
                                 output.write(buffer, 0, count)
                             }
