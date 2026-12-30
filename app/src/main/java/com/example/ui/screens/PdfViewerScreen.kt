@@ -1,7 +1,14 @@
 package com.example.ui.screens
 
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.os.Build
 import android.view.KeyEvent
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
@@ -42,6 +49,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VerticalSplit
 import androidx.compose.material.icons.filled.ZoomIn
@@ -86,7 +94,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import java.net.URLEncoder
 import com.example.R
 import com.example.data.local.PdfNoteEntity
 import com.example.data.pdf.PdfDocumentController
@@ -269,6 +279,19 @@ fun StudyPdfViewerPane(
                     }
                 }
             }
+        }
+
+        is PdfViewerUiState.WebFallback -> {
+            PdfWebFallbackPane(
+                state = state,
+                pdfController = pdfController,
+                showSplitButton = showSplitButton,
+                isSplitActive = isSplitActive,
+                onCycleReadingMode = onCycleReadingMode,
+                onPickLocalPdf = onPickLocalPdf,
+                onToggleSplit = onToggleSplit,
+                modifier = modifier,
+            )
         }
 
         is PdfViewerUiState.Ready -> {
@@ -814,3 +837,313 @@ private fun PdfEmptyState(
         }
     }
 }
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun PdfWebFallbackPane(
+    state: PdfViewerUiState.WebFallback,
+    pdfController: PdfDocumentController,
+    showSplitButton: Boolean,
+    isSplitActive: Boolean,
+    onCycleReadingMode: () -> Unit,
+    onPickLocalPdf: () -> Unit,
+    onToggleSplit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var isLoading by remember { mutableStateOf(true) }
+    var usePdfJsLocal by remember(state.localFilePath, state.remoteUrl) {
+        mutableStateOf(state.remoteUrl.isNullOrBlank())
+    }
+    var localTooLargeError by remember { mutableStateOf<String?>(null) }
+
+    val filterCss = remember(state.readingMode) {
+        when (state.readingMode) {
+            PdfReadingMode.LIGHT -> "none"
+            PdfReadingMode.NIGHT -> "invert(0.92) hue-rotate(180deg)"
+            PdfReadingMode.SEPIA -> "sepia(0.35) brightness(0.96)"
+        }
+    }
+
+    LaunchedEffect(filterCss, webViewRef, isLoading) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        wv.evaluateJavascript(
+            "(function(){var el=document.getElementById('pages')||document.body;if(el)el.style.filter='$filterCss';})();",
+            null,
+        )
+    }
+
+    LaunchedEffect(usePdfJsLocal, state.localFilePath, webViewRef, isLoading) {
+        if (!usePdfJsLocal || isLoading) return@LaunchedEffect
+        val wv = webViewRef ?: return@LaunchedEffect
+        val b64 = pdfController.readFileBase64(state.localFilePath)
+        if (b64 == null) {
+            localTooLargeError = "This local PDF is over 24 MB for Compatibility Reader. Try opening it from its web link."
+            return@LaunchedEffect
+        }
+        localTooLargeError = null
+        // Reset buffer then inject in safe 128 KB chunks to stay well under JS bridge limits
+        wv.evaluateJavascript("window._pdfChunks=[];", null)
+        val chunkSize = 128 * 1024
+        var offset = 0
+        while (offset < b64.length) {
+            val end = minOf(offset + chunkSize, b64.length)
+            val chunk = b64.substring(offset, end)
+            wv.evaluateJavascript("window._pdfChunks.push('$chunk');", null)
+            offset = end
+        }
+        wv.evaluateJavascript("if(window.renderInjectedPdf)window.renderInjectedPdf();", null)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    Icons.Filled.PictureAsPdf,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = state.note.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (usePdfJsLocal) "Compatibility Reader (PDF.js)" else "Compatibility Reader (Cloud)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                    )
+                }
+
+                IconButton(
+                    onClick = onCycleReadingMode,
+                    modifier = Modifier.testTag("pdf_fallback_mode_button"),
+                ) {
+                    Icon(
+                        imageVector = when (state.readingMode) {
+                            PdfReadingMode.LIGHT -> Icons.Filled.LightMode
+                            PdfReadingMode.NIGHT -> Icons.Filled.DarkMode
+                            PdfReadingMode.SEPIA -> Icons.Filled.MenuBook
+                        },
+                        contentDescription = "Switch reading theme",
+                        tint = MaterialTheme.colorScheme.secondary,
+                    )
+                }
+                if (!state.remoteUrl.isNullOrBlank()) {
+                    IconButton(
+                        onClick = {
+                            isLoading = true
+                            usePdfJsLocal = !usePdfJsLocal
+                        },
+                        modifier = Modifier.testTag("pdf_fallback_switch_engine"),
+                    ) {
+                        Icon(
+                            Icons.Filled.GridView,
+                            contentDescription = "Switch compatibility reader mode",
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = {
+                        isLoading = true
+                        webViewRef?.reload()
+                    },
+                    modifier = Modifier.testTag("pdf_fallback_reload"),
+                ) {
+                    Icon(
+                        Icons.Filled.Refresh,
+                        contentDescription = stringResource(R.string.cd_reload),
+                    )
+                }
+                IconButton(onClick = onPickLocalPdf) {
+                    Icon(
+                        Icons.Filled.UploadFile,
+                        contentDescription = stringResource(R.string.open_local_pdf),
+                    )
+                }
+                if (showSplitButton) {
+                    IconButton(onClick = onToggleSplit) {
+                        Icon(
+                            Icons.Filled.VerticalSplit,
+                            contentDescription = stringResource(R.string.cd_split),
+                            tint = if (isSplitActive) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (isLoading) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp),
+                color = MaterialTheme.colorScheme.secondary,
+            )
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            val remote = state.remoteUrl
+            val targetModeKey = "${state.localFilePath}|$usePdfJsLocal"
+            androidx.compose.runtime.key(targetModeKey) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            setBackgroundColor(android.graphics.Color.parseColor("#0E1320"))
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                            }
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                                setSupportZoom(true)
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                                allowFileAccess = false
+                                allowContentAccess = false
+                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    isLoading = false
+                                }
+
+                                override fun onRenderProcessGone(
+                                    view: WebView?,
+                                    detail: RenderProcessGoneDetail?,
+                                ): Boolean {
+                                    return true
+                                }
+                            }
+                            webViewRef = this
+                            isLoading = true
+                            if (!usePdfJsLocal && !remote.isNullOrBlank()) {
+                                val encoded = URLEncoder.encode(remote, "UTF-8")
+                                loadUrl("https://docs.google.com/gview?embedded=true&url=$encoded")
+                            } else {
+                                loadDataWithBaseURL(
+                                    "https://cdnjs.cloudflare.com/",
+                                    buildLocalPdfJsHtml(),
+                                    "text/html",
+                                    "UTF-8",
+                                    null,
+                                )
+                            }
+                        }
+                    },
+                    onRelease = { wv ->
+                        if (webViewRef === wv) webViewRef = null
+                        runCatching {
+                            wv.stopLoading()
+                            wv.onPause()
+                            wv.webViewClient = WebViewClient()
+                            wv.removeAllViews()
+                            wv.post { runCatching { wv.destroy() } }
+                        }
+                    },
+                )
+            }
+
+            localTooLargeError?.let { msg ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background.copy(alpha = 0.94f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(24.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun buildLocalPdfJsHtml(): String = """
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=yes"/>
+<style>
+  html,body{margin:0;padding:8px;background:#0E1320;color:#F1F5F9;font-family:sans-serif;}
+  #status{text-align:center;padding:18px;font-size:14px;color:#94A3B8;}
+  #pages{display:flex;flex-direction:column;align-items:center;gap:12px;}
+  canvas{max-width:100%;height:auto;border-radius:6px;background:#ffffff;box-shadow:0 6px 20px rgba(0,0,0,0.4);}
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+</head>
+<body>
+<div id="status">Loading PDF pages...</div>
+<div id="pages"></div>
+<script>
+  window._pdfChunks = window._pdfChunks || [];
+  window.renderInjectedPdf = async function() {
+    var status = document.getElementById('status');
+    var container = document.getElementById('pages');
+    try {
+      if (typeof pdfjsLib === 'undefined') {
+        status.textContent = 'PDF reader engine needs internet once to load.';
+        return;
+      }
+      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      var b64 = (window._pdfChunks || []).join('');
+      window._pdfChunks = [];
+      var raw = atob(b64);
+      var bytes = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      var doc = await pdfjsLib.getDocument({data: bytes}).promise;
+      status.textContent = doc.numPages + ' pages';
+      container.innerHTML = '';
+      var maxWidth = Math.max(360, window.innerWidth - 20);
+      for (var p = 1; p <= doc.numPages; p++) {
+        var page = await doc.getPage(p);
+        var vp1 = page.getViewport({scale: 1});
+        var scale = Math.min(2.0, maxWidth / vp1.width);
+        var vp = page.getViewport({scale: scale});
+        var c = document.createElement('canvas');
+        c.width = vp.width;
+        c.height = vp.height;
+        container.appendChild(c);
+        await page.render({canvasContext: c.getContext('2d'), viewport: vp}).promise;
+      }
+    } catch (e) {
+      status.textContent = 'Could not render PDF: ' + (e && e.message ? e.message : e);
+    }
+  };
+</script>
+</body>
+</html>
+""".trimIndent()
+

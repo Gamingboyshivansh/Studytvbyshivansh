@@ -56,6 +56,7 @@ import com.example.R
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.local.PdfNoteEntity
+import com.example.data.pdf.PdfDownloader
 import com.example.data.repository.UrlUtils
 import com.example.ui.components.TvFocusCard
 import com.example.ui.components.TvPillAction
@@ -251,6 +252,14 @@ fun LibraryScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(bottom = 16.dp),
                     ) {
+                        item(key = "pdf_ttl_banner") {
+                            Text(
+                                text = "Downloaded PDFs auto-delete after 48h. Opening them again resets the timer without re-downloading.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
+                        }
                         items(pdfNotes, key = { it.id }) { note ->
                             val progress = if (note.totalPages > 0) {
                                 ((note.lastPage + 1).toFloat() / note.totalPages.toFloat()).coerceIn(0f, 1f)
@@ -284,10 +293,19 @@ fun LibraryScreen(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
+                                            val metaText = buildList {
+                                                add("Page ${note.lastPage + 1} of ${note.totalPages.coerceAtLeast(1)}")
+                                                add(UrlUtils.formatBytes(note.fileSizeBytes))
+                                                if (note.isInternalFile) {
+                                                    add(PdfDownloader.formatRemainingTtl(note.lastOpenedAt))
+                                                }
+                                            }.joinToString("  •  ")
                                             Text(
-                                                text = "Page ${note.lastPage + 1} of ${note.totalPages.coerceAtLeast(1)}  •  ${UrlUtils.formatBytes(note.fileSizeBytes)}",
+                                                text = metaText,
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         IconButton(onClick = { onDeletePdfNote(note) }) {

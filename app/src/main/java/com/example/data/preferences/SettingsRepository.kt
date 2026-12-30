@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.repository.SearchEngine
 import com.example.data.repository.UrlUtils
@@ -22,6 +23,7 @@ data class BrowserSettings(
     val cursorSpeed: Float = 1.0f,
     val interceptPdfLinks: Boolean = true,
     val keepScreenOn: Boolean = true,
+    val linkedFolderUris: Set<String> = emptySet(),
 )
 
 class SettingsRepository(private val context: Context) {
@@ -32,6 +34,7 @@ class SettingsRepository(private val context: Context) {
         val cursorSpeed = floatPreferencesKey("cursor_speed")
         val interceptPdfLinks = booleanPreferencesKey("intercept_pdf_links")
         val keepScreenOn = booleanPreferencesKey("keep_screen_on")
+        val linkedFolderUris = stringSetPreferencesKey("linked_folder_uris")
     }
 
     val settingsFlow: Flow<BrowserSettings> = context.studyTvDataStore.data.map { prefs ->
@@ -47,6 +50,7 @@ class SettingsRepository(private val context: Context) {
             cursorSpeed = (prefs[Keys.cursorSpeed] ?: 1.0f).coerceIn(0.5f, 2.0f),
             interceptPdfLinks = prefs[Keys.interceptPdfLinks] ?: true,
             keepScreenOn = prefs[Keys.keepScreenOn] ?: true,
+            linkedFolderUris = prefs[Keys.linkedFolderUris] ?: emptySet(),
         )
     }
 
@@ -74,5 +78,19 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setKeepScreenOn(enabled: Boolean) {
         context.studyTvDataStore.edit { it[Keys.keepScreenOn] = enabled }
+    }
+
+    suspend fun addLinkedFolder(uriString: String) {
+        context.studyTvDataStore.edit { prefs ->
+            val current = prefs[Keys.linkedFolderUris] ?: emptySet()
+            prefs[Keys.linkedFolderUris] = current + uriString
+        }
+    }
+
+    suspend fun removeLinkedFolder(uriString: String) {
+        context.studyTvDataStore.edit { prefs ->
+            val current = prefs[Keys.linkedFolderUris] ?: emptySet()
+            prefs[Keys.linkedFolderUris] = current - uriString
+        }
     }
 }

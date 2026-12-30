@@ -16,6 +16,7 @@ data class DownloadedPdf(
     val title: String,
     val sizeBytes: Long,
     val sourceUrl: String,
+    val reusedFromCache: Boolean = false,
 )
 
 class PdfDownloader(
@@ -30,6 +31,35 @@ class PdfDownloader(
 
     private val maxFileBytes = 150L * 1024L * 1024L // 150 MB safety cap
 
+    companion object {
+        const val DOWNLOAD_TTL_MS: Long = 48L * 60L * 60L * 1000L // 48 hours
+        private const val STALE_TEMP_TTL_MS: Long = 60L * 60L * 1000L // 1 hour
+
+        fun isExpired(lastActiveMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
+            if (lastActiveMs <= 0L) return false
+            return (nowMs - lastActiveMs) >= DOWNLOAD_TTL_MS
+        }
+
+        fun remainingTtlMs(lastActiveMs: Long, nowMs: Long = System.currentTimeMillis()): Long {
+            if (lastActiveMs <= 0L) return DOWNLOAD_TTL_MS
+            val elapsed = (nowMs - lastActiveMs).coerceAtLeast(0L)
+            return (DOWNLOAD_TTL_MS - elapsed).coerceAtLeast(0L)
+        }
+
+        fun formatRemainingTtl(lastActiveMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+            val remaining = remainingTtlMs(lastActiveMs, nowMs)
+            if (remaining <= 0L) return "Expired"
+            val totalMinutes = remaining / 60_000L
+            val hours = totalMinutes / 60L
+            val minutes = totalMinutes % 60L
+            return when {
+                hours > 0L -> "Deletes in ${hours}h ${minutes}m"
+                minutes > 0L -> "Deletes in ${minutes}m"
+                else -> "Deletes soon"
+            }
+        }
+    }
+
     private fun pdfDirectory(): File {
         val dir = File(context.filesDir, "pdfs")
         if (!dir.exists()) dir.mkdirs()
@@ -38,6 +68,97 @@ class PdfDownloader(
 
     private val defaultUserAgent =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    /**
+     * Checks if a valid, non-expired downloaded PDF already exists locally for [rawUrl].
+     * If found and still valid, resets its 48-hour expiry timer and returns it.
+     * If expired, deletes it and returns null.
+     */
+    suspend fun findCachedByUrl(
+        rawUrl: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): DownloadedPdf? = withContext(Dispatchers.IO) {
+        val cleanUrl = UrlUtils.normalizeStrictWebUrl(rawUrl) ?: return@withContext null
+        val hash = sha256Short(cleanUrl)
+        val prefix = "${hash}_"
+        val baseDir = pdfDirectory().canonicalFile
+        val matches = baseDir.listFiles { f ->
+            f.isFile && f.name.startsWith(prefix) && f.name.lowercase().endsWith(".pdf")
+        }?.sortedByDescending { it.lastModified() }.orEmpty()
+
+        for (candidate in matches) {
+            val canonical = runCatching { candidate.canonicalFile }.getOrNull() ?: continue
+            if (!canonical.path.startsWith(baseDir.path + File.separator)) continue
+            if (canonical.length() < 16L || isExpired(canonical.lastModified(), nowMs)) {
+                runCatching { canonical.delete() }
+                continue
+            }
+            // Reset 48-hour auto-delete timer on reuse
+            runCatching { canonical.setLastModified(nowMs) }
+            val friendlyName = canonical.name.removePrefix(prefix)
+            return@withContext DownloadedPdf(
+                file = canonical,
+                title = friendlyName.removeSuffix(".pdf").replace('_', ' ').ifBlank { "Lecture Notes" },
+                sizeBytes = canonical.length(),
+                sourceUrl = cleanUrl,
+                reusedFromCache = true,
+            )
+        }
+        null
+    }
+
+    /**
+     * Resets the 48-hour auto-delete timer for an internal downloaded PDF.
+     */
+    fun touchInternalFile(path: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        return runCatching {
+            val baseDir = pdfDirectory().canonicalFile
+            val candidate = File(path).canonicalFile
+            if (candidate.path.startsWith(baseDir.path + File.separator) && candidate.isFile) {
+                candidate.setLastModified(nowMs)
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Deletes all internal downloaded PDFs older than 48 hours (and stale .tmp files older than 1 hour).
+     * Returns canonical paths of deleted PDF files.
+     */
+    suspend fun purgeExpiredInternalFiles(
+        protectedPaths: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<String> = withContext(Dispatchers.IO) {
+        val deleted = mutableListOf<String>()
+        val baseDir = pdfDirectory().canonicalFile
+        val protectedCanonical = protectedPaths.mapNotNull {
+            runCatching { File(it).canonicalPath }.getOrNull()
+        }.toSet()
+        val files = runCatching { baseDir.listFiles() }.getOrNull() ?: return@withContext deleted
+        for (file in files) {
+            if (!file.isFile) continue
+            val canonical = runCatching { file.canonicalFile }.getOrNull() ?: continue
+            if (!canonical.path.startsWith(baseDir.path + File.separator)) continue
+            if (canonical.path in protectedCanonical) continue
+            val lower = canonical.name.lowercase()
+            when {
+                lower.endsWith(".tmp") -> {
+                    if ((nowMs - canonical.lastModified()) >= STALE_TEMP_TTL_MS) {
+                        runCatching { canonical.delete() }
+                    }
+                }
+                lower.endsWith(".pdf") -> {
+                    if (isExpired(canonical.lastModified(), nowMs)) {
+                        if (runCatching { canonical.delete() }.getOrDefault(false)) {
+                            deleted.add(canonical.path)
+                        }
+                    }
+                }
+            }
+        }
+        deleted
+    }
 
     suspend fun download(
         rawUrl: String,
@@ -89,24 +210,48 @@ class PdfDownloader(
                 }
 
                 var bytesReadTotal = 0L
-                val headerBytes = ByteArray(5)
-                var headerRead = 0
+                val preambleCheck = ByteArray(1024)
+                var preambleLen = 0
+                var pdfOffset = -1
+                var foundHeader = false
+
                 body.byteStream().use { input ->
                     FileOutputStream(tempFile).use { output ->
                         val buffer = ByteArray(16 * 1024)
                         while (true) {
                             val count = input.read(buffer)
                             if (count == -1) break
-                            if (headerRead < 5) {
-                                val toCopy = minOf(5 - headerRead, count)
-                                System.arraycopy(buffer, 0, headerBytes, headerRead, toCopy)
-                                headerRead += toCopy
+                            if (!foundHeader) {
+                                val spaceLeft = preambleCheck.size - preambleLen
+                                val toCopy = minOf(spaceLeft, count)
+                                if (toCopy > 0) {
+                                    System.arraycopy(buffer, 0, preambleCheck, preambleLen, toCopy)
+                                    preambleLen += toCopy
+                                }
+                                pdfOffset = findPdfHeaderOffset(preambleCheck, preambleLen)
+                                if (pdfOffset >= 0) {
+                                    foundHeader = true
+                                    val writeLen = preambleLen - pdfOffset
+                                    if (writeLen > 0) {
+                                        output.write(preambleCheck, pdfOffset, writeLen)
+                                        bytesReadTotal += writeLen
+                                    }
+                                    val remainderStart = toCopy
+                                    val remainderLen = count - remainderStart
+                                    if (remainderLen > 0) {
+                                        output.write(buffer, remainderStart, remainderLen)
+                                        bytesReadTotal += remainderLen
+                                    }
+                                } else if (preambleLen >= preambleCheck.size) {
+                                    break
+                                }
+                            } else {
+                                bytesReadTotal += count
+                                if (bytesReadTotal > maxFileBytes) {
+                                    throw IllegalStateException("PDF exceeds 150 MB limit.")
+                                }
+                                output.write(buffer, 0, count)
                             }
-                            bytesReadTotal += count
-                            if (bytesReadTotal > maxFileBytes) {
-                                throw IllegalStateException("PDF exceeds 150 MB limit.")
-                            }
-                            output.write(buffer, 0, count)
                             if (totalBytes > 0L) {
                                 onProgress((bytesReadTotal.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
                             } else {
@@ -114,16 +259,11 @@ class PdfDownloader(
                             }
                         }
                         output.flush()
+                        runCatching { output.fd.sync() }
                     }
                 }
 
-                // Verify PDF file signature (%PDF-)
-                val isPdfMagic = headerRead >= 4 &&
-                    headerBytes[0] == '%'.code.toByte() &&
-                    headerBytes[1] == 'P'.code.toByte() &&
-                    headerBytes[2] == 'D'.code.toByte() &&
-                    headerBytes[3] == 'F'.code.toByte()
-                if (!isPdfMagic) {
+                if (!foundHeader || bytesReadTotal < 16L) {
                     tempFile.delete()
                     throw IllegalStateException("This link did not return a valid PDF document.")
                 }
@@ -133,12 +273,15 @@ class PdfDownloader(
                     tempFile.copyTo(targetFile, overwrite = true)
                     tempFile.delete()
                 }
+                // Explicitly start the 48-hour expiry timer from completion time
+                runCatching { targetFile.setLastModified(System.currentTimeMillis()) }
 
                 DownloadedPdf(
                     file = targetFile,
                     title = friendlyName.removeSuffix(".pdf").replace('_', ' ').ifBlank { "Lecture Notes" },
                     sizeBytes = targetFile.length(),
                     sourceUrl = cleanUrl,
+                    reusedFromCache = false,
                 )
             }
         }

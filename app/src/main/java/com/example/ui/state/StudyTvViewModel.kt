@@ -12,8 +12,11 @@ import com.example.StudyTvApplication
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.local.PdfNoteEntity
+import com.example.data.pdf.LocalFileBrowser
+import com.example.data.pdf.LocalFileEntry
 import com.example.data.pdf.PdfDocumentController
 import com.example.data.pdf.PdfDownloader
+import com.example.data.pdf.PdfOpenResult
 import com.example.data.preferences.BrowserSettings
 import com.example.data.preferences.SettingsRepository
 import com.example.data.repository.SearchEngine
@@ -21,14 +24,18 @@ import com.example.data.repository.StudyTvRepository
 import com.example.data.repository.UrlUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class AppScreen {
     HOME,
@@ -83,6 +90,14 @@ sealed interface PdfViewerUiState {
         val showThumbnails: Boolean = false,
     ) : PdfViewerUiState
 
+    data class WebFallback(
+        val note: PdfNoteEntity,
+        val localFilePath: String,
+        val remoteUrl: String?,
+        val reason: String,
+        val readingMode: PdfReadingMode = PdfReadingMode.LIGHT,
+    ) : PdfViewerUiState
+
     data class Error(val message: String, val retryUrl: String? = null) : PdfViewerUiState
 }
 
@@ -94,6 +109,7 @@ class StudyTvViewModel(
 ) : AndroidViewModel(application) {
 
     val pdfController = PdfDocumentController(application)
+    val fileBrowser = LocalFileBrowser(application)
 
     private val _screen = MutableStateFlow(AppScreen.HOME)
     val screen: StateFlow<AppScreen> = _screen.asStateFlow()
@@ -145,6 +161,14 @@ class StudyTvViewModel(
     init {
         viewModelScope.launch {
             repository.ensureDefaultBookmarks()
+        }
+        viewModelScope.launch {
+            cleanupExpiredDownloadedPdfs()
+            // Periodically sweep while the app stays open on Fire TV / Android TV
+            while (isActive) {
+                delay(15L * 60L * 1000L)
+                cleanupExpiredDownloadedPdfs()
+            }
         }
         viewModelScope.launch {
             settingsRepository.settingsFlow.collect { s ->
@@ -386,12 +410,46 @@ class StudyTvViewModel(
 
     fun openSavedPdfNote(note: PdfNoteEntity, keepSplit: Boolean = false) {
         val target = if (keepSplit || _screen.value == AppScreen.SPLIT_VIEW) AppScreen.SPLIT_VIEW else AppScreen.PDF_VIEWER
+        if (note.isInternalFile) {
+            viewModelScope.launch {
+                val nowMs = System.currentTimeMillis()
+                val file = File(note.sourceUri)
+                val lastActive = maxOf(file.lastModified(), note.lastOpenedAt)
+                if (!file.exists() || PdfDownloader.isExpired(lastActive, nowMs)) {
+                    withContext(Dispatchers.IO) {
+                        pdfDownloader.deleteInternalFile(note.sourceUri)
+                    }
+                    repository.deletePdfNote(note)
+                    val remote = note.remoteUrl
+                    if (!remote.isNullOrBlank()) {
+                        postMessage("PDF expired after 48h — downloading again")
+                        openRemotePdf(remote, switchToSplitIfActive = keepSplit)
+                    } else {
+                        postMessage("This downloaded PDF expired after 48h and was removed")
+                    }
+                    return@launch
+                }
+                // Reset 48-hour auto-delete timer on reopen
+                withContext(Dispatchers.IO) {
+                    pdfDownloader.touchInternalFile(note.sourceUri, nowMs)
+                }
+                navigateToScreen(target)
+                openPdfSource(
+                    sourceUri = note.sourceUri,
+                    title = note.title,
+                    remoteUrl = note.remoteUrl,
+                    isInternalFile = true,
+                    sizeBytes = note.fileSizeBytes,
+                )
+            }
+            return
+        }
         navigateToScreen(target)
         openPdfSource(
             sourceUri = note.sourceUri,
             title = note.title,
             remoteUrl = note.remoteUrl,
-            isInternalFile = note.isInternalFile,
+            isInternalFile = false,
             sizeBytes = note.fileSizeBytes,
         )
     }
@@ -419,18 +477,50 @@ class StudyTvViewModel(
 
         downloadJob?.cancel()
         downloadJob = viewModelScope.launch {
-            val cached = repository.findPdfByRemoteUrl(cleanUrl)
-            if (cached != null && java.io.File(cached.sourceUri).exists()) {
+            cleanupExpiredDownloadedPdfs()
+            val nowMs = System.currentTimeMillis()
+
+            // 1. Check Room record for an existing non-expired download of this URL
+            val cachedNote = repository.findPdfByRemoteUrl(cleanUrl)
+            if (cachedNote != null && cachedNote.isInternalFile) {
+                val cachedFile = File(cachedNote.sourceUri)
+                val lastActive = maxOf(cachedFile.lastModified(), cachedNote.lastOpenedAt)
+                if (cachedFile.exists() && !PdfDownloader.isExpired(lastActive, nowMs)) {
+                    withContext(Dispatchers.IO) {
+                        pdfDownloader.touchInternalFile(cachedNote.sourceUri, nowMs)
+                    }
+                    postMessage("Opened saved PDF — 48h delete timer reset")
+                    openPdfSource(
+                        sourceUri = cachedNote.sourceUri,
+                        title = cachedNote.title,
+                        remoteUrl = cachedNote.remoteUrl,
+                        isInternalFile = true,
+                        sizeBytes = if (cachedFile.length() > 0L) cachedFile.length() else cachedNote.fileSizeBytes,
+                    )
+                    return@launch
+                } else {
+                    withContext(Dispatchers.IO) {
+                        pdfDownloader.deleteInternalFile(cachedNote.sourceUri)
+                    }
+                    repository.deletePdfNote(cachedNote)
+                }
+            }
+
+            // 2. Also check internal downloads folder directly by URL hash (prevents duplicate download even if DB entry was removed)
+            val diskCached = pdfDownloader.findCachedByUrl(cleanUrl, nowMs)
+            if (diskCached != null) {
+                postMessage("Opened saved PDF — 48h delete timer reset")
                 openPdfSource(
-                    sourceUri = cached.sourceUri,
-                    title = cached.title,
-                    remoteUrl = cached.remoteUrl,
+                    sourceUri = diskCached.file.absolutePath,
+                    title = diskCached.title,
+                    remoteUrl = diskCached.sourceUrl,
                     isInternalFile = true,
-                    sizeBytes = cached.fileSizeBytes,
+                    sizeBytes = diskCached.sizeBytes,
                 )
                 return@launch
             }
 
+            // 3. Not present locally (or expired & deleted) — download fresh
             _pdfState.value = PdfViewerUiState.Downloading(url = cleanUrl, progress = null)
             val result = pdfDownloader.download(
                 rawUrl = cleanUrl,
@@ -468,33 +558,67 @@ class StudyTvViewModel(
     ) {
         viewModelScope.launch {
             _pdfState.value = PdfViewerUiState.Loading(title)
+            if (isInternalFile) {
+                withContext(Dispatchers.IO) {
+                    pdfDownloader.touchInternalFile(sourceUri)
+                }
+            }
             val openResult = pdfController.open(sourceUri)
-            openResult.onSuccess { totalPages ->
+            openResult.onSuccess { result ->
                 val existing = repository.findPdfBySource(sourceUri)
-                val resumePage = (existing?.lastPage ?: 0).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
-                val resumeZoom = (existing?.zoomLevel ?: 1.0f).coerceIn(0.75f, 2.5f)
-                val record = PdfNoteEntity(
-                    id = existing?.id ?: 0,
-                    title = existing?.title ?: title,
-                    sourceUri = sourceUri,
-                    remoteUrl = existing?.remoteUrl ?: remoteUrl,
-                    isInternalFile = existing?.isInternalFile ?: isInternalFile,
-                    fileSizeBytes = if (sizeBytes > 0L) sizeBytes else existing?.fileSizeBytes ?: 0L,
-                    lastPage = resumePage,
-                    totalPages = totalPages,
-                    zoomLevel = resumeZoom,
-                    lastOpenedAt = System.currentTimeMillis(),
-                )
-                val id = repository.upsertPdfNote(record)
-                val savedNote = if (record.id == 0L) record.copy(id = id) else record
-                _pdfState.value = PdfViewerUiState.Ready(
-                    note = savedNote,
-                    currentPage = resumePage,
-                    totalPages = totalPages,
-                    zoomLevel = resumeZoom,
-                    rotationDegrees = 0,
-                    readingMode = PdfReadingMode.LIGHT,
-                )
+                when (result) {
+                    is PdfOpenResult.NativeReady -> {
+                        val totalPages = result.pageCount
+                        val resumePage = (existing?.lastPage ?: 0).coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                        val resumeZoom = (existing?.zoomLevel ?: 1.0f).coerceIn(0.75f, 2.5f)
+                        val record = PdfNoteEntity(
+                            id = existing?.id ?: 0,
+                            title = existing?.title ?: title,
+                            sourceUri = sourceUri,
+                            remoteUrl = existing?.remoteUrl ?: remoteUrl,
+                            isInternalFile = existing?.isInternalFile ?: isInternalFile,
+                            fileSizeBytes = if (result.fileSizeBytes > 0L) result.fileSizeBytes else sizeBytes,
+                            lastPage = resumePage,
+                            totalPages = totalPages,
+                            zoomLevel = resumeZoom,
+                            lastOpenedAt = System.currentTimeMillis(),
+                        )
+                        val id = repository.upsertPdfNote(record)
+                        val savedNote = if (record.id == 0L) record.copy(id = id) else record
+                        _pdfState.value = PdfViewerUiState.Ready(
+                            note = savedNote,
+                            currentPage = resumePage,
+                            totalPages = totalPages,
+                            zoomLevel = resumeZoom,
+                            rotationDegrees = 0,
+                            readingMode = PdfReadingMode.LIGHT,
+                        )
+                    }
+
+                    is PdfOpenResult.FallbackRequired -> {
+                        val record = PdfNoteEntity(
+                            id = existing?.id ?: 0,
+                            title = existing?.title ?: title,
+                            sourceUri = sourceUri,
+                            remoteUrl = existing?.remoteUrl ?: remoteUrl,
+                            isInternalFile = existing?.isInternalFile ?: isInternalFile,
+                            fileSizeBytes = if (result.fileSizeBytes > 0L) result.fileSizeBytes else sizeBytes,
+                            lastPage = existing?.lastPage ?: 0,
+                            totalPages = existing?.totalPages ?: 0,
+                            zoomLevel = existing?.zoomLevel ?: 1.0f,
+                            lastOpenedAt = System.currentTimeMillis(),
+                        )
+                        val id = repository.upsertPdfNote(record)
+                        val savedNote = if (record.id == 0L) record.copy(id = id) else record
+                        postMessage("Opened in Compatibility PDF Reader")
+                        _pdfState.value = PdfViewerUiState.WebFallback(
+                            note = savedNote,
+                            localFilePath = result.localFilePath,
+                            remoteUrl = savedNote.remoteUrl,
+                            reason = result.reason,
+                        )
+                    }
+                }
             }.onFailure { err ->
                 _pdfState.value = PdfViewerUiState.Error(
                     message = err.message ?: "Could not render this PDF file.",
@@ -535,13 +659,25 @@ class StudyTvViewModel(
     }
 
     fun cyclePdfReadingMode() {
-        val current = _pdfState.value as? PdfViewerUiState.Ready ?: return
-        val next = when (current.readingMode) {
-            PdfReadingMode.LIGHT -> PdfReadingMode.NIGHT
-            PdfReadingMode.NIGHT -> PdfReadingMode.SEPIA
-            PdfReadingMode.SEPIA -> PdfReadingMode.LIGHT
+        when (val current = _pdfState.value) {
+            is PdfViewerUiState.Ready -> {
+                val next = when (current.readingMode) {
+                    PdfReadingMode.LIGHT -> PdfReadingMode.NIGHT
+                    PdfReadingMode.NIGHT -> PdfReadingMode.SEPIA
+                    PdfReadingMode.SEPIA -> PdfReadingMode.LIGHT
+                }
+                _pdfState.value = current.copy(readingMode = next)
+            }
+            is PdfViewerUiState.WebFallback -> {
+                val next = when (current.readingMode) {
+                    PdfReadingMode.LIGHT -> PdfReadingMode.NIGHT
+                    PdfReadingMode.NIGHT -> PdfReadingMode.SEPIA
+                    PdfReadingMode.SEPIA -> PdfReadingMode.LIGHT
+                }
+                _pdfState.value = current.copy(readingMode = next)
+            }
+            else -> Unit
         }
-        _pdfState.value = current.copy(readingMode = next)
     }
 
     fun togglePdfThumbnails() {
@@ -557,7 +693,9 @@ class StudyTvViewModel(
                 }
             }
             val active = _pdfState.value
-            if (active is PdfViewerUiState.Ready && active.note.sourceUri == note.sourceUri) {
+            val isActiveNote = (active is PdfViewerUiState.Ready && active.note.sourceUri == note.sourceUri) ||
+                (active is PdfViewerUiState.WebFallback && active.note.sourceUri == note.sourceUri)
+            if (isActiveNote) {
                 pdfController.close()
                 _pdfState.value = PdfViewerUiState.Idle
             }
@@ -568,7 +706,62 @@ class StudyTvViewModel(
 
     private fun persistPdfProgress(sourceUri: String, page: Int, total: Int, zoom: Float) {
         viewModelScope.launch {
+            val nowMs = System.currentTimeMillis()
+            val activeNote = when (val state = _pdfState.value) {
+                is PdfViewerUiState.Ready -> state.note
+                is PdfViewerUiState.WebFallback -> state.note
+                else -> null
+            }
+            if (activeNote?.isInternalFile == true) {
+                withContext(Dispatchers.IO) {
+                    pdfDownloader.touchInternalFile(sourceUri, nowMs)
+                }
+            }
             repository.updatePdfProgress(sourceUri, page, total, zoom)
+        }
+    }
+
+    private suspend fun cleanupExpiredDownloadedPdfs() {
+        val nowMs = System.currentTimeMillis()
+        val activeSource = when (val state = _pdfState.value) {
+            is PdfViewerUiState.Ready -> state.note.sourceUri
+            is PdfViewerUiState.WebFallback -> state.note.sourceUri
+            else -> null
+        }
+        val protected = if (activeSource != null) setOf(activeSource) else emptySet()
+        val deletedPaths = pdfDownloader.purgeExpiredInternalFiles(
+            protectedPaths = protected,
+            nowMs = nowMs,
+        )
+        val deletedSet = deletedPaths.toSet()
+
+        val allNotes = repository.allPdfNotes.first()
+        for (note in allNotes) {
+            if (!note.isInternalFile) continue
+            if (note.sourceUri == activeSource) continue
+            val file = File(note.sourceUri)
+            val canonical = withContext(Dispatchers.IO) {
+                runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+            }
+            val missingOrPurged = !file.exists() || canonical in deletedSet
+            val expiredByRecord = PdfDownloader.isExpired(
+                maxOf(file.lastModified(), note.lastOpenedAt),
+                nowMs,
+            )
+            if (missingOrPurged || expiredByRecord) {
+                if (file.exists()) {
+                    withContext(Dispatchers.IO) {
+                        pdfDownloader.deleteInternalFile(note.sourceUri)
+                    }
+                }
+                repository.deletePdfNote(note)
+            }
+        }
+    }
+
+    fun cleanupExpiredDownloadsNow() {
+        viewModelScope.launch {
+            cleanupExpiredDownloadedPdfs()
         }
     }
 
@@ -603,6 +796,58 @@ class StudyTvViewModel(
 
     fun updateKeepScreenOn(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setKeepScreenOn(enabled) }
+    }
+
+    // ---- In-App Local PDF File Manager ----
+
+    fun openFileManagerEntry(entry: LocalFileEntry) {
+        if (entry.isDirectory) return
+        val targetScreen = if (_screen.value == AppScreen.SPLIT_VIEW) AppScreen.SPLIT_VIEW else AppScreen.PDF_VIEWER
+        navigateToScreen(targetScreen)
+        openPdfSource(
+            sourceUri = entry.pathOrUri,
+            title = entry.name.removeSuffix(".pdf").ifBlank { "Study Notes" },
+            remoteUrl = null,
+            isInternalFile = entry.isInternalDownloaded,
+            sizeBytes = entry.sizeBytes,
+        )
+    }
+
+    fun addLinkedFolderUri(uri: Uri) {
+        val context = getApplication<Application>()
+        runCatching {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(uri, flags)
+        }
+        viewModelScope.launch {
+            settingsRepository.addLinkedFolder(uri.toString())
+            postMessage("Folder linked to StudyTV File Manager")
+        }
+    }
+
+    fun removeLinkedFolderUri(uriString: String) {
+        viewModelScope.launch {
+            settingsRepository.removeLinkedFolder(uriString)
+            postMessage("Folder unlinked")
+        }
+    }
+
+    fun deleteInternalFileEntry(entry: LocalFileEntry) {
+        viewModelScope.launch {
+            fileBrowser.deleteInternalPdf(entry.pathOrUri)
+            val existing = repository.findPdfBySource(entry.pathOrUri)
+            if (existing != null) {
+                repository.deletePdfNote(existing)
+            }
+            val active = _pdfState.value
+            val isActive = (active is PdfViewerUiState.Ready && active.note.sourceUri == entry.pathOrUri) ||
+                (active is PdfViewerUiState.WebFallback && active.note.sourceUri == entry.pathOrUri)
+            if (isActive) {
+                pdfController.close()
+                _pdfState.value = PdfViewerUiState.Idle
+            }
+            postMessage("Deleted ${entry.name}")
+        }
     }
 
     fun postMessage(message: String) {

@@ -44,6 +44,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.repository.UrlUtils
 import com.example.ui.components.AddBookmarkDialog
+import com.example.ui.components.LocalPdfManagerDialog
 import com.example.ui.components.OpenPdfUrlDialog
 import com.example.ui.components.StudyTvBottomBar
 import com.example.ui.components.StudyTvNavRail
@@ -127,17 +128,28 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     var showAddBookmarkDialog by remember { mutableStateOf(false) }
     var showOpenPdfUrlDialog by remember { mutableStateOf(false) }
+    var showLocalFileManager by remember { mutableStateOf(false) }
 
     val isCurrentPageBookmarked = remember(bookmarks, browserState.currentUrl) {
         bookmarks.any { it.url == browserState.currentUrl }
     }
 
-    // Zero-permission SAF PDF picker
+    // Zero-permission SAF PDF picker (available as fallback inside in-app file manager)
     val openPdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
+            showLocalFileManager = false
             viewModel.openLocalPdfUri(uri)
+        }
+    }
+
+    // Zero-permission SAF Folder Tree linker so users can permanently browse Downloads / USB folders inside StudyTV
+    val openFolderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.addLinkedFolderUri(uri)
         }
     }
 
@@ -196,7 +208,7 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                                     recentHistory = history,
                                     pdfNotes = pdfNotes,
                                     onOpenUrl = { viewModel.openUrlOrSearch(it) },
-                                    onPickLocalPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                                    onPickLocalPdf = { showLocalFileManager = true },
                                     onOpenPdfUrlDialog = { showOpenPdfUrlDialog = true },
                                     onOpenAddBookmark = { showAddBookmarkDialog = true },
                                     onOpenPdfNote = { viewModel.openSavedPdfNote(it) },
@@ -263,7 +275,7 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                                         pdfController = viewModel.pdfController,
                                         showSplitButton = true,
                                         isSplitActive = true,
-                                        onPickLocalPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                                        onPickLocalPdf = { showLocalFileManager = true },
                                         onOpenPdfUrlDialog = { showOpenPdfUrlDialog = true },
                                         onOpenSavedNote = { viewModel.openSavedPdfNote(it, keepSplit = true) },
                                         onPrevPage = viewModel::prevPdfPage,
@@ -321,7 +333,7 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                                     pdfController = viewModel.pdfController,
                                     showSplitButton = true,
                                     isSplitActive = false,
-                                    onPickLocalPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                                    onPickLocalPdf = { showLocalFileManager = true },
                                     onOpenPdfUrlDialog = { showOpenPdfUrlDialog = true },
                                     onOpenSavedNote = { viewModel.openSavedPdfNote(it) },
                                     onPrevPage = viewModel::prevPdfPage,
@@ -347,7 +359,7 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                                     onOpenAddBookmark = { showAddBookmarkDialog = true },
                                     onTogglePin = viewModel::toggleBookmarkPin,
                                     onDeleteBookmark = viewModel::deleteBookmark,
-                                    onPickLocalPdf = { openPdfLauncher.launch(arrayOf("application/pdf")) },
+                                    onPickLocalPdf = { showLocalFileManager = true },
                                     onOpenPdfNote = { viewModel.openSavedPdfNote(it) },
                                     onDeletePdfNote = viewModel::deletePdfNote,
                                     onDeleteHistoryItem = viewModel::deleteHistoryItem,
@@ -406,6 +418,29 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                 showOpenPdfUrlDialog = false
                 viewModel.openRemotePdf(rawUrl)
             },
+        )
+    }
+
+    if (showLocalFileManager) {
+        LocalPdfManagerDialog(
+            fileBrowser = viewModel.fileBrowser,
+            linkedFolderUris = settings.linkedFolderUris,
+            onDismiss = { showLocalFileManager = false },
+            onSelectEntry = { entry ->
+                showLocalFileManager = false
+                viewModel.openFileManagerEntry(entry)
+            },
+            onAddFolder = {
+                runCatching { openFolderTreeLauncher.launch(null) }
+                    .onFailure { viewModel.postMessage("Folder picker is unavailable on this device.") }
+            },
+            onRemoveLinkedFolder = { uri -> viewModel.removeLinkedFolderUri(uri) },
+            onOpenSystemPicker = {
+                runCatching { openPdfLauncher.launch(arrayOf("application/pdf")) }
+                    .onFailure { viewModel.postMessage("System file picker is unavailable on this device.") }
+            },
+            onOpenPdfUrlDialog = { showOpenPdfUrlDialog = true },
+            onDeleteInternalPdf = { entry -> viewModel.deleteInternalFileEntry(entry) },
         )
     }
 }
