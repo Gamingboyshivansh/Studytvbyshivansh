@@ -1507,28 +1507,67 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
           // Small PDF: load in one direct bridge read (zero fetch)
           loadingTask = pdfjsLib.getDocument({ data: decodeBridgeChunk(0, fileLen) });
         } else if (fileLen > 524288 && typeof pdfjsLib.PDFDataRangeTransport === 'function') {
-          // Large PDF (up to 1 GB+): stream 512 KB slices directly via native RandomAccessFile bridge
+          // Large PDF (up to 1 GB+): read in safe 512 KB native bridge slices, then deliver
+          // ONE combined buffer with the EXACT original `begin` offset required by PDF.js 3.x.
           class StudyTvRangeTransport extends pdfjsLib.PDFDataRangeTransport {
             constructor(length) {
               super(length, null);
               this._fileLength = length;
+              this._aborted = false;
+            }
+            abort() {
+              this._aborted = true;
             }
             requestDataRange(begin, end) {
               var self = this;
+              var exactBegin = begin;
               var start = Math.max(0, Math.floor(begin));
               var limit = Math.min(self._fileLength, Math.floor(end));
+              if (limit <= start) return;
               var sliceSize = 524288;
+              var chunks = [];
+              var totalBytes = 0;
+
               function pump(pos) {
-                if (pos >= limit) return;
+                if (self._aborted) return;
+                if (pos >= limit) {
+                  if (totalBytes <= 0) return;
+                  var combined;
+                  if (chunks.length === 1) {
+                    combined = chunks[0];
+                  } else {
+                    combined = new Uint8Array(totalBytes);
+                    var writeOffset = 0;
+                    for (var i = 0; i < chunks.length; i++) {
+                      combined.set(chunks[i], writeOffset);
+                      writeOffset += chunks[i].length;
+                    }
+                  }
+                  try {
+                    self.onDataRange(exactBegin, combined);
+                  } catch (err) {
+                    if (!self._aborted) {
+                      status.textContent = 'Could not read PDF bytes: ' + (err && err.message ? err.message : err);
+                    }
+                  }
+                  return;
+                }
                 var nextEnd = Math.min(limit, pos + sliceSize);
                 setTimeout(function() {
+                  if (self._aborted) return;
                   try {
                     var bytes = decodeBridgeChunk(pos, nextEnd);
-                    if (bytes.length === 0) return;
-                    self.onDataRange(pos, bytes);
+                    if (bytes.length === 0) {
+                      pump(limit);
+                      return;
+                    }
+                    chunks.push(bytes);
+                    totalBytes += bytes.length;
                     pump(pos + bytes.length);
                   } catch (err) {
-                    status.textContent = 'Could not read PDF bytes: ' + (err && err.message ? err.message : err);
+                    if (!self._aborted) {
+                      status.textContent = 'Could not read PDF bytes: ' + (err && err.message ? err.message : err);
+                    }
                   }
                 }, 0);
               }
@@ -1540,6 +1579,7 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
             length: fileLen,
             range: transport,
             rangeChunkSize: 524288,
+            disableRange: false,
             disableAutoFetch: true,
             disableStream: true,
           });
