@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
@@ -98,6 +99,7 @@ fun LocalPdfManagerDialog(
     onOpenSystemPicker: () -> Unit,
     onOpenPdfUrlDialog: () -> Unit,
     onDeleteInternalPdf: (LocalFileEntry) -> Unit,
+    onOpenWithExternal: (LocalFileEntry) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val roots = remember(linkedFolderUris) { fileBrowser.getRoots(linkedFolderUris) }
@@ -489,6 +491,11 @@ fun LocalPdfManagerDialog(
                                             } else {
                                                 null
                                             },
+                                            onOpenWith = if (!entry.isDirectory) {
+                                                { onOpenWithExternal(entry) }
+                                            } else {
+                                                null
+                                            },
                                         )
                                     }
                                 }
@@ -578,6 +585,7 @@ private fun FileEntryRow(
     dateText: String,
     onClick: () -> Unit,
     onDelete: (() -> Unit)?,
+    onOpenWith: (() -> Unit)?,
 ) {
     TvFocusCard(
         onClick = onClick,
@@ -643,6 +651,18 @@ private fun FileEntryRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (onOpenWith != null) {
+                IconButton(
+                    onClick = onOpenWith,
+                    modifier = Modifier.testTag("file_open_with"),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = stringResource(R.string.cd_open_with),
+                        tint = MaterialTheme.colorScheme.secondary,
+                    )
+                }
             }
             if (onDelete != null) {
                 IconButton(onClick = onDelete) {

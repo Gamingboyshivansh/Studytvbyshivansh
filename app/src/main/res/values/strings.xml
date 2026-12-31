@@ -62,6 +62,8 @@
     <string name="cd_app_logo">StudyTV icon</string>
     <string name="cd_menu">Toggle controls bar</string>
     <string name="cd_open_in_pdf">Open link as PDF</string>
+    <string name="open_with">Open With</string>
+    <string name="cd_open_with">Open PDF in another app</string>
     <string name="cd_remove_item">Remove item</string>
     <string name="cd_edit_url">Edit address bar</string>
     <string name="cd_fit_width">Fit page to width</string>

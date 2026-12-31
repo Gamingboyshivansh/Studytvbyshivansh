@@ -12,6 +12,7 @@ import com.example.StudyTvApplication
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.HistoryEntity
 import com.example.data.local.PdfNoteEntity
+import com.example.data.pdf.ExternalPdfLauncher
 import com.example.data.pdf.LocalFileBrowser
 import com.example.data.pdf.LocalFileEntry
 import com.example.data.pdf.PdfDocumentController
@@ -78,7 +79,12 @@ data class BrowserUiState(
 
 sealed interface PdfViewerUiState {
     data object Idle : PdfViewerUiState
-    data class Downloading(val url: String, val progress: Float?) : PdfViewerUiState
+    data class Downloading(
+        val url: String,
+        val progress: Float?,
+        val bytesDownloaded: Long = 0L,
+        val totalBytes: Long = -1L,
+    ) : PdfViewerUiState
     data class Loading(val title: String) : PdfViewerUiState
     data class Ready(
         val note: PdfNoteEntity,
@@ -528,8 +534,18 @@ class StudyTvViewModel(
                 cookieHeader = cookieHeader,
                 userAgent = userAgent,
                 refererHeader = refererHeader,
-                onProgress = { progress ->
-                    _pdfState.value = PdfViewerUiState.Downloading(url = cleanUrl, progress = progress)
+                onProgress = { bytesRead, totalBytes ->
+                    val pct = if (totalBytes > 0L) {
+                        (bytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        null
+                    }
+                    _pdfState.value = PdfViewerUiState.Downloading(
+                        url = cleanUrl,
+                        progress = pct,
+                        bytesDownloaded = bytesRead,
+                        totalBytes = totalBytes,
+                    )
                 },
             )
             result.onSuccess { downloaded ->
@@ -829,6 +845,19 @@ class StudyTvViewModel(
         viewModelScope.launch {
             settingsRepository.removeLinkedFolder(uriString)
             postMessage("Folder unlinked")
+        }
+    }
+
+    fun openPdfWithExternalApp(sourcePathOrUri: String, title: String = "Open PDF with") {
+        viewModelScope.launch {
+            val result = ExternalPdfLauncher.openWithChooser(
+                context = getApplication<Application>(),
+                sourcePathOrUri = sourcePathOrUri,
+                title = title,
+            )
+            result.onFailure { err ->
+                postMessage(err.message ?: "No external PDF app available.")
+            }
         }
     }
 

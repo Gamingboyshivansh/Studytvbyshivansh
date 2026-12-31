@@ -91,6 +91,40 @@ class PdfDocumentController(
                 closeLocked()
                 thumbCache.evictAll()
 
+                val trimmed = sourceUri.trim()
+
+                // Zero-copy fast path for content:// PDFs (instant open, 0 extra disk space for 100 MB+ books)
+                if (trimmed.startsWith("content://")) {
+                    val uri = Uri.parse(trimmed)
+                    var directPfd: ParcelFileDescriptor? = null
+                    var directRenderer: PdfRenderer? = null
+                    try {
+                        directPfd = context.contentResolver.openFileDescriptor(uri, "r")
+                        if (directPfd != null) {
+                            val size = directPfd.statSize.coerceAtLeast(0L)
+                            directRenderer = PdfRenderer(directPfd)
+                            val count = directRenderer.pageCount
+                            if (count > 0) {
+                                directRenderer.openPage(0).use { /* ok */ }
+                                descriptor = directPfd
+                                renderer = directRenderer
+                                pageCount = count
+                                currentSourceUri = sourceUri
+                                currentLocalFilePath = null
+                                return@runCatching PdfOpenResult.NativeReady(
+                                    pageCount = count,
+                                    localFilePath = sourceUri,
+                                    fileSizeBytes = size,
+                                )
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // Fall through cleanly to staged seekable copy + Compatibility Reader
+                    }
+                    runCatching { directRenderer?.close() }
+                    runCatching { directPfd?.close() }
+                }
+
                 val localFile = stageToSeekableFile(sourceUri)
                 if (!localFile.exists() || localFile.length() < 16L) {
                     throw IllegalStateException("PDF file is empty or unreadable.")
@@ -175,7 +209,7 @@ class PdfDocumentController(
                         // Fall back cleanly if skip was short
                     }
                     FileOutputStream(staged).use { output ->
-                        input.copyTo(output, bufferSize = 64 * 1024)
+                        input.copyTo(output, bufferSize = 256 * 1024)
                         output.flush()
                         runCatching { output.fd.sync() }
                     }
@@ -193,6 +227,13 @@ class PdfDocumentController(
             throw SecurityException("Invalid PDF staging path.")
         }
 
+        val freeBytes = runCatching { stagingDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+        if (freeBytes < 120L * 1024L * 1024L) {
+            throw IllegalStateException(
+                "Low device storage (${freeBytes / (1024 * 1024)} MB free). Use Open With to read large PDFs without copying.",
+            )
+        }
+
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Could not read selected PDF file.")
 
@@ -202,58 +243,63 @@ class PdfDocumentController(
         var preambleLen = 0
         var headerFound = false
 
-        inputStream.use { input ->
-            FileOutputStream(temp).use { output ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val count = input.read(buf)
-                    if (count == -1) break
-                    if (!headerFound) {
-                        val spaceLeft = preamble.size - preambleLen
-                        val toCopy = minOf(spaceLeft, count)
-                        if (toCopy > 0) {
-                            System.arraycopy(buf, 0, preamble, preambleLen, toCopy)
-                            preambleLen += toCopy
+        try {
+            inputStream.use { input ->
+                FileOutputStream(temp).use { output ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val count = input.read(buf)
+                        if (count == -1) break
+                        if (!headerFound) {
+                            val spaceLeft = preamble.size - preambleLen
+                            val toCopy = minOf(spaceLeft, count)
+                            if (toCopy > 0) {
+                                System.arraycopy(buf, 0, preamble, preambleLen, toCopy)
+                                preambleLen += toCopy
+                            }
+                            val off = findPdfHeaderOffset(preamble, preambleLen)
+                            if (off >= 0) {
+                                headerFound = true
+                                val writeLen = preambleLen - off
+                                if (writeLen > 0) {
+                                    output.write(preamble, off, writeLen)
+                                    totalWritten += writeLen
+                                }
+                                val remLen = count - toCopy
+                                if (remLen > 0) {
+                                    output.write(buf, toCopy, remLen)
+                                    totalWritten += remLen
+                                }
+                            } else if (preambleLen >= preamble.size) {
+                                // Not starting with PDF header; write raw so caller shows clean error
+                                output.write(preamble, 0, preambleLen)
+                                totalWritten += preambleLen
+                                val remLen = count - toCopy
+                                if (remLen > 0) {
+                                    output.write(buf, toCopy, remLen)
+                                    totalWritten += remLen
+                                }
+                                headerFound = true
+                            }
+                        } else {
+                            output.write(buf, 0, count)
+                            totalWritten += count
                         }
-                        val off = findPdfHeaderOffset(preamble, preambleLen)
-                        if (off >= 0) {
-                            headerFound = true
-                            val writeLen = preambleLen - off
-                            if (writeLen > 0) {
-                                output.write(preamble, off, writeLen)
-                                totalWritten += writeLen
-                            }
-                            val remLen = count - toCopy
-                            if (remLen > 0) {
-                                output.write(buf, toCopy, remLen)
-                                totalWritten += remLen
-                            }
-                        } else if (preambleLen >= preamble.size) {
-                            // Not starting with PDF header; write raw so caller shows clean error
-                            output.write(preamble, 0, preambleLen)
-                            totalWritten += preambleLen
-                            val remLen = count - toCopy
-                            if (remLen > 0) {
-                                output.write(buf, toCopy, remLen)
-                                totalWritten += remLen
-                            }
-                            headerFound = true
+                        if (totalWritten > 1024L * 1024L * 1024L) {
+                            throw IllegalStateException("PDF exceeds 1 GB limit.")
                         }
-                    } else {
-                        output.write(buf, 0, count)
-                        totalWritten += count
                     }
-                    if (totalWritten > 200L * 1024L * 1024L) {
-                        throw IllegalStateException("PDF exceeds 200 MB limit.")
-                    }
+                    output.flush()
+                    runCatching { output.fd.sync() }
                 }
-                output.flush()
-                runCatching { output.fd.sync() }
             }
+        } catch (err: Throwable) {
+            runCatching { temp.delete() }
+            throw err
         }
 
         if (totalWritten <= 0L) {
-            temp.delete()
+            runCatching { temp.delete() }
             throw IllegalStateException("Selected PDF file is empty.")
         }
         if (staged.exists()) staged.delete()
@@ -267,8 +313,9 @@ class PdfDocumentController(
     private fun pruneStagingDir(dir: File) {
         runCatching {
             val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
-            if (files.size > 6) {
-                files.drop(6).forEach { it.delete() }
+            // Keep at most 2 staged files so 100 MB+ PDFs never fill Fire Stick / phone cache
+            if (files.size > 2) {
+                files.drop(2).forEach { it.delete() }
             }
         }
     }

@@ -289,6 +289,7 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                                         onRetryRemote = {
                                             viewModel.openRemotePdf(it, switchToSplitIfActive = true)
                                         },
+                                        onOpenWithExternal = viewModel::openPdfWithExternalApp,
                                         modifier = paneModifier,
                                     )
                                 }
@@ -345,6 +346,7 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                                     onToggleThumbnails = viewModel::togglePdfThumbnails,
                                     onToggleSplit = viewModel::toggleSplitView,
                                     onRetryRemote = { viewModel.openRemotePdf(it) },
+                                    onOpenWithExternal = viewModel::openPdfWithExternalApp,
                                 )
                             }
 
@@ -441,6 +443,7 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
             },
             onOpenPdfUrlDialog = { showOpenPdfUrlDialog = true },
             onDeleteInternalPdf = { entry -> viewModel.deleteInternalFileEntry(entry) },
+            onOpenWithExternal = { entry -> viewModel.openPdfWithExternalApp(entry.pathOrUri, entry.name) },
         )
     }
 }

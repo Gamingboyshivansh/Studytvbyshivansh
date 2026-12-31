@@ -40,6 +40,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
@@ -136,6 +137,7 @@ fun StudyPdfViewerPane(
     onToggleThumbnails: () -> Unit,
     onToggleSplit: () -> Unit,
     onRetryRemote: (String) -> Unit,
+    onOpenWithExternal: (pathOrUrl: String, title: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var showGoToDialog by remember { mutableStateOf(false) }
@@ -194,8 +196,13 @@ fun StudyPdfViewerPane(
                                     .clip(RoundedCornerShape(99.dp)),
                                 color = MaterialTheme.colorScheme.secondary,
                             )
+                            val sizeProgress = if (state.totalBytes > 0L) {
+                                "${UrlUtils.formatBytes(state.bytesDownloaded)} / ${UrlUtils.formatBytes(state.totalBytes)}  •  ${(p * 100).toInt()}%"
+                            } else {
+                                "${(p * 100).toInt()}%"
+                            }
                             Text(
-                                text = "${(p * 100).toInt()}%",
+                                text = sizeProgress,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.secondary,
                             )
@@ -207,6 +214,13 @@ fun StudyPdfViewerPane(
                                     .clip(RoundedCornerShape(99.dp)),
                                 color = MaterialTheme.colorScheme.secondary,
                             )
+                            if (state.bytesDownloaded > 0L) {
+                                Text(
+                                    text = "${UrlUtils.formatBytes(state.bytesDownloaded)} downloaded",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
                         }
                     }
                 }
@@ -273,6 +287,15 @@ fun StudyPdfViewerPane(
                                 Button(onClick = { onRetryRemote(state.retryUrl) }) {
                                     Text(stringResource(R.string.retry))
                                 }
+                                Button(
+                                    onClick = { onOpenWithExternal(state.retryUrl, "Open PDF with") },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                    ),
+                                ) {
+                                    Text(stringResource(R.string.open_with))
+                                }
                             }
                             Button(
                                 onClick = onPickLocalPdf,
@@ -297,6 +320,7 @@ fun StudyPdfViewerPane(
                 onCycleReadingMode = onCycleReadingMode,
                 onPickLocalPdf = onPickLocalPdf,
                 onToggleSplit = onToggleSplit,
+                onOpenWithExternal = onOpenWithExternal,
                 modifier = modifier,
             )
         }
@@ -457,6 +481,17 @@ fun StudyPdfViewerPane(
                                 contentDescription = stringResource(R.string.cd_pages),
                                 tint = if (state.showThumbnails) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                onOpenWithExternal(state.note.sourceUri, state.note.title)
+                            },
+                            modifier = Modifier.testTag("pdf_open_with_button"),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = stringResource(R.string.cd_open_with),
                             )
                         }
                         IconButton(
@@ -854,12 +889,16 @@ private fun PdfWebFallbackPane(
     onCycleReadingMode: () -> Unit,
     onPickLocalPdf: () -> Unit,
     onToggleSplit: () -> Unit,
+    onOpenWithExternal: (pathOrUrl: String, title: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var isLoading by remember { mutableStateOf(true) }
+    val tooLargeForCloudViewer = state.note.fileSizeBytes > 24L * 1024L * 1024L
+    // Always default to local streaming HTTP Range PDF.js when a local copy exists,
+    // avoiding Google Docs Viewer's 25 MB "The file is too large to preview" error.
     var usePdfJsLocal by remember(state.localFilePath, state.remoteUrl) {
-        mutableStateOf(state.remoteUrl.isNullOrBlank())
+        mutableStateOf(state.localFilePath.isNotBlank() || state.remoteUrl.isNullOrBlank())
     }
     // Unique unguessable token per opened file so shouldInterceptRequest serves only this one file
     val sessionToken = remember(state.localFilePath) { UUID.randomUUID().toString() }
@@ -933,7 +972,7 @@ private fun PdfWebFallbackPane(
                         tint = MaterialTheme.colorScheme.secondary,
                     )
                 }
-                if (!state.remoteUrl.isNullOrBlank()) {
+                if (!state.remoteUrl.isNullOrBlank() && !tooLargeForCloudViewer) {
                     IconButton(
                         onClick = {
                             isLoading = true
@@ -947,6 +986,16 @@ private fun PdfWebFallbackPane(
                         )
                     }
                 }
+                TvPillAction(
+                    label = stringResource(R.string.open_with),
+                    icon = Icons.AutoMirrored.Filled.OpenInNew,
+                    accentColor = MaterialTheme.colorScheme.secondary,
+                    onClick = {
+                        val target = state.localFilePath.ifBlank { state.note.sourceUri }
+                        onOpenWithExternal(target, state.note.title)
+                    },
+                    testTag = "pdf_fallback_open_with",
+                )
                 IconButton(
                     onClick = {
                         isLoading = true
@@ -1360,7 +1409,8 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
     }
 
     function recycleFarPages(centerPage) {
-      var keepDistance = 5;
+      // Keep at most ~5 rendered canvases in memory so 100 MB+ scanned books stay smooth on low-RAM TVs
+      var keepDistance = 2;
       for (var p = 1; p <= totalPages; p++) {
         if (Math.abs(p - centerPage) > keepDistance) {
           if (renderTasks[p]) {
@@ -1388,7 +1438,7 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
       pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
       var loadingTask = pdfjsLib.getDocument({
         url: pdfUrl,
-        rangeChunkSize: 524288,
+        rangeChunkSize: 1048576,
         disableAutoFetch: true,
         disableStream: true,
       });
