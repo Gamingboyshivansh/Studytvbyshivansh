@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.view.KeyEvent
 import android.view.ViewGroup
@@ -44,10 +46,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FilterBAndW
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.LightMode
@@ -57,6 +61,7 @@ import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VerticalSplit
+import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.Button
@@ -76,6 +81,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,12 +107,16 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import com.example.R
 import com.example.data.local.PdfNoteEntity
@@ -136,10 +146,12 @@ fun StudyPdfViewerPane(
     onZoomChange: (Float) -> Unit,
     onRotate: () -> Unit,
     onCycleReadingMode: () -> Unit,
+    onToggleFullRender: () -> Unit,
     onToggleThumbnails: () -> Unit,
     onToggleSplit: () -> Unit,
     onRetryRemote: (String) -> Unit,
     onOpenWithExternal: (pathOrUrl: String, title: String) -> Unit,
+    onFallbackPageChanged: (pageIndexZeroBased: Int, totalPages: Int) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     var showGoToDialog by remember { mutableStateOf(false) }
@@ -320,9 +332,11 @@ fun StudyPdfViewerPane(
                 showSplitButton = showSplitButton,
                 isSplitActive = isSplitActive,
                 onCycleReadingMode = onCycleReadingMode,
+                onToggleFullRender = onToggleFullRender,
                 onPickLocalPdf = onPickLocalPdf,
                 onToggleSplit = onToggleSplit,
                 onOpenWithExternal = onOpenWithExternal,
+                onFallbackPageChanged = onFallbackPageChanged,
                 modifier = modifier,
             )
         }
@@ -373,6 +387,20 @@ fun StudyPdfViewerPane(
                             ),
                         ),
                     )
+                    PdfReadingMode.BLACK_WHITE -> {
+                        val c = 1.18f
+                        val t = (-0.5f * c + 0.5f) * 255f
+                        ColorFilter.colorMatrix(
+                            ColorMatrix(
+                                floatArrayOf(
+                                    0.299f * c, 0.587f * c, 0.114f * c, 0f, t,
+                                    0.299f * c, 0.587f * c, 0.114f * c, 0f, t,
+                                    0.299f * c, 0.587f * c, 0.114f * c, 0f, t,
+                                    0f, 0f, 0f, 1f, 0f,
+                                ),
+                            ),
+                        )
+                    }
                 }
             }
 
@@ -380,6 +408,7 @@ fun StudyPdfViewerPane(
                 PdfReadingMode.LIGHT -> Color(0xFF0E1320)
                 PdfReadingMode.NIGHT -> DarkPaperBg
                 PdfReadingMode.SEPIA -> SepiaTint.copy(alpha = 0.2f)
+                PdfReadingMode.BLACK_WHITE -> Color(0xFF0A0D14)
             }
 
             Column(
@@ -460,6 +489,7 @@ fun StudyPdfViewerPane(
                                     PdfReadingMode.LIGHT -> Icons.Filled.LightMode
                                     PdfReadingMode.NIGHT -> Icons.Filled.DarkMode
                                     PdfReadingMode.SEPIA -> Icons.Filled.MenuBook
+                                    PdfReadingMode.BLACK_WHITE -> Icons.Filled.FilterBAndW
                                 },
                                 contentDescription = "Switch reading theme",
                                 tint = MaterialTheme.colorScheme.secondary,
@@ -616,6 +646,33 @@ fun StudyPdfViewerPane(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        val clockFormat = remember {
+                            SimpleDateFormat("dd MMM  •  hh:mm a", Locale.getDefault())
+                        }
+                        var currentDateTime by remember {
+                            mutableStateOf(clockFormat.format(Date()))
+                        }
+                        LaunchedEffect(Unit) {
+                            while (true) {
+                                currentDateTime = clockFormat.format(Date())
+                                delay(15_000L)
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.testTag("pdf_clock_badge"),
+                        ) {
+                            Text(
+                                text = currentDateTime,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+
                         IconButton(
                             onClick = onPrevPage,
                             enabled = state.currentPage > 0,
@@ -889,11 +946,14 @@ private fun PdfWebFallbackPane(
     showSplitButton: Boolean,
     isSplitActive: Boolean,
     onCycleReadingMode: () -> Unit,
+    onToggleFullRender: () -> Unit,
     onPickLocalPdf: () -> Unit,
     onToggleSplit: () -> Unit,
     onOpenWithExternal: (pathOrUrl: String, title: String) -> Unit,
+    onFallbackPageChanged: (pageIndexZeroBased: Int, totalPages: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val latestPageChanged by rememberUpdatedState(onFallbackPageChanged)
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     val tooLargeForCloudViewer = state.note.fileSizeBytes > 24L * 1024L * 1024L
@@ -911,6 +971,7 @@ private fun PdfWebFallbackPane(
             PdfReadingMode.LIGHT -> "none"
             PdfReadingMode.NIGHT -> "invert(0.92) hue-rotate(180deg)"
             PdfReadingMode.SEPIA -> "sepia(0.35) brightness(0.96)"
+            PdfReadingMode.BLACK_WHITE -> "grayscale(1) contrast(1.18)"
         }
     }
 
@@ -918,6 +979,15 @@ private fun PdfWebFallbackPane(
         val wv = webViewRef ?: return@LaunchedEffect
         wv.evaluateJavascript(
             "(function(){var el=document.getElementById('pages')||document.body;if(el)el.style.filter='$filterCss';})();",
+            null,
+        )
+    }
+
+    LaunchedEffect(state.fullRenderMode, webViewRef, isLoading, usePdfJsLocal) {
+        if (!usePdfJsLocal) return@LaunchedEffect
+        val wv = webViewRef ?: return@LaunchedEffect
+        wv.evaluateJavascript(
+            "if(window.setFullRenderMode)window.setFullRenderMode(${state.fullRenderMode});",
             null,
         )
     }
@@ -953,7 +1023,13 @@ private fun PdfWebFallbackPane(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = if (usePdfJsLocal) "Compatibility Reader (PDF.js)" else "Compatibility Reader (Cloud)",
+                        text = if (usePdfJsLocal) {
+                            val modeTag = if (state.fullRenderMode) "Full PDF" else "Lazy"
+                            val themeTag = if (state.readingMode == PdfReadingMode.BLACK_WHITE) " • B&W" else ""
+                            "Compatibility Reader • $modeTag$themeTag"
+                        } else {
+                            "Compatibility Reader (Cloud)"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
@@ -969,9 +1045,22 @@ private fun PdfWebFallbackPane(
                             PdfReadingMode.LIGHT -> Icons.Filled.LightMode
                             PdfReadingMode.NIGHT -> Icons.Filled.DarkMode
                             PdfReadingMode.SEPIA -> Icons.Filled.MenuBook
+                            PdfReadingMode.BLACK_WHITE -> Icons.Filled.FilterBAndW
                         },
                         contentDescription = "Switch reading theme",
                         tint = MaterialTheme.colorScheme.secondary,
+                    )
+                }
+                if (usePdfJsLocal) {
+                    TvPillAction(
+                        label = stringResource(
+                            if (state.fullRenderMode) R.string.pdf_render_full else R.string.pdf_render_lazy,
+                        ),
+                        icon = if (state.fullRenderMode) Icons.Filled.AutoStories else Icons.Filled.ViewAgenda,
+                        selected = state.fullRenderMode,
+                        accentColor = MaterialTheme.colorScheme.primary,
+                        onClick = onToggleFullRender,
+                        testTag = "pdf_fallback_render_mode_toggle",
                     )
                 }
                 if (!state.remoteUrl.isNullOrBlank() && !tooLargeForCloudViewer) {
@@ -1001,7 +1090,23 @@ private fun PdfWebFallbackPane(
                 IconButton(
                     onClick = {
                         isLoading = true
-                        webViewRef?.reload()
+                        val wv = webViewRef
+                        if (usePdfJsLocal && wv != null) {
+                            wv.loadDataWithBaseURL(
+                                "https://cdnjs.cloudflare.com/",
+                                buildLocalPdfJsHtml(
+                                    pdfUrl = virtualPdfUrl,
+                                    sizeLabel = UrlUtils.formatBytes(state.note.fileSizeBytes),
+                                    initialFullMode = state.fullRenderMode,
+                                    initialPageOneBased = (state.note.lastPage + 1).coerceAtLeast(1),
+                                ),
+                                "text/html",
+                                "UTF-8",
+                                null,
+                            )
+                        } else {
+                            wv?.reload()
+                        }
                     },
                     modifier = Modifier.testTag("pdf_fallback_reload"),
                 ) {
@@ -1046,7 +1151,12 @@ private fun PdfWebFallbackPane(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         val rangeBridge = if (state.localFilePath.isNotBlank()) {
-                            PdfRangeBridge(state.localFilePath)
+                            PdfRangeBridge(
+                                filePath = state.localFilePath,
+                                onPageProgress = { pageZeroBased, totalPages ->
+                                    latestPageChanged(pageZeroBased, totalPages)
+                                },
+                            )
                         } else {
                             null
                         }
@@ -1116,6 +1226,8 @@ private fun PdfWebFallbackPane(
                                     buildLocalPdfJsHtml(
                                         pdfUrl = virtualPdfUrl,
                                         sizeLabel = UrlUtils.formatBytes(state.note.fileSizeBytes),
+                                        initialFullMode = state.fullRenderMode,
+                                        initialPageOneBased = (state.note.lastPage + 1).coerceAtLeast(1),
                                     ),
                                     "text/html",
                                     "UTF-8",
@@ -1333,20 +1445,46 @@ private class BoundedFileInputStream(
  * Avoids fetch()/CORS/OPTIONS preflight/shouldInterceptRequest failures on Amazon System WebView
  * while keeping allowFileAccess and allowContentAccess disabled and accepting NO file paths from JS.
  */
-private class PdfRangeBridge(filePath: String) {
+private class PdfRangeBridge(
+    filePath: String,
+    private val onPageProgress: (pageIndexZeroBased: Int, totalPages: Int) -> Unit = { _, _ -> },
+) {
     private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val file = File(filePath)
     private var raf: RandomAccessFile? = null
     private val cachedLength: Long = if (file.exists() && file.isFile) file.length() else 0L
     private val maxChunkBytes = 512 * 1024 // 512 KB per bridge call
+    @Volatile
+    private var lastReportedPage: Int = -1
+    @Volatile
+    private var lastReportedTotal: Int = -1
+    @Volatile
+    private var closed: Boolean = false
 
     @JavascriptInterface
     fun getLength(): Long = cachedLength
 
     @JavascriptInterface
+    fun onPageChanged(pageOneBased: Int, totalPages: Int) {
+        if (closed || totalPages <= 0) return
+        val clampedOneBased = pageOneBased.coerceIn(1, totalPages)
+        val zeroBased = clampedOneBased - 1
+        if (zeroBased == lastReportedPage && totalPages == lastReportedTotal) return
+        lastReportedPage = zeroBased
+        lastReportedTotal = totalPages
+        mainHandler.post {
+            if (!closed) {
+                onPageProgress(zeroBased, totalPages)
+            }
+        }
+    }
+
+    @JavascriptInterface
     fun readRangeBase64(begin: Long, end: Long): String {
-        if (cachedLength <= 0L) return ""
+        if (cachedLength <= 0L || closed) return ""
         synchronized(lock) {
+            if (closed) return ""
             return runCatching {
                 val safeBegin = begin.coerceIn(0L, cachedLength)
                 val safeEnd = end.coerceIn(safeBegin, cachedLength)
@@ -1368,6 +1506,7 @@ private class PdfRangeBridge(filePath: String) {
     }
 
     fun close() {
+        closed = true
         synchronized(lock) {
             runCatching { raf?.close() }
             raf = null
@@ -1375,8 +1514,14 @@ private class PdfRangeBridge(filePath: String) {
     }
 }
 
-private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
+private fun buildLocalPdfJsHtml(
+    pdfUrl: String,
+    sizeLabel: String,
+    initialFullMode: Boolean = false,
+    initialPageOneBased: Int = 1,
+): String {
     val safeSize = sizeLabel.replace(Regex("[^0-9A-Za-z .]"), "")
+    val safeInitialPage = initialPageOneBased.coerceAtLeast(1)
     return """
 <!doctype html>
 <html>
@@ -1385,16 +1530,18 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
 <meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=yes"/>
 <style>
   html,body{margin:0;padding:0;background:#0E1320;color:#F1F5F9;font-family:sans-serif;}
-  #topbar{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:center;gap:10px;padding:8px 12px;background:rgba(14,19,32,0.92);border-bottom:1px solid #1E293B;font-size:13px;color:#CBD5E1;}
+  #topbar{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;padding:8px 12px;background:rgba(14,19,32,0.92);border-bottom:1px solid #1E293B;font-size:13px;color:#CBD5E1;}
   #topbar button{background:#1E293B;color:#F1F5F9;border:1px solid #334155;border-radius:8px;padding:6px 12px;font-size:13px;}
+  #clock{white-space:nowrap;color:#F59E0B;background:#161E31;border:1px solid #334155;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;letter-spacing:0.2px;}
   #pages{display:flex;flex-direction:column;align-items:center;gap:12px;padding:10px 8px 32px;}
-  .page-slot{position:relative;display:flex;align-items:center;justify-content:center;background:#161E31;border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,0.4);overflow:hidden;color:#64748B;font-size:13px;}
+  .page-slot{position:relative;display:flex;align-items:center;justify-content:center;background:#161E31;border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,0.4);overflow:hidden;color:#64748B;font-size:13px;scroll-margin-top:64px;}
   .page-slot canvas{display:block;width:100%;height:100%;background:#ffffff;}
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
 <body>
 <div id="topbar">
+  <span id="clock">--</span>
   <button id="prevBtn" type="button">Prev</button>
   <span id="status">Loading PDF ($safeSize)...</span>
   <button id="nextBtn" type="button">Next</button>
@@ -1403,34 +1550,190 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
 <script>
   (async function() {
     var status = document.getElementById('status');
+    var clockEl = document.getElementById('clock');
     var container = document.getElementById('pages');
     var prevBtn = document.getElementById('prevBtn');
     var nextBtn = document.getElementById('nextBtn');
+
+    function updateClock() {
+      if (!clockEl) return;
+      try {
+        var now = new Date();
+        var d = now.toLocaleDateString(undefined, { day: '2-digit', month: 'short' });
+        var t = now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        clockEl.textContent = d + '  •  ' + t;
+      } catch (_) {
+        clockEl.textContent = new Date().toLocaleString();
+      }
+    }
+    updateClock();
+    setInterval(updateClock, 10000);
+
     var pdfUrl = '$pdfUrl';
-    var currentPage = 1;
+    var requestedStartPage = $safeInitialPage;
+    var currentPage = requestedStartPage;
     var totalPages = 0;
     var pdfDoc = null;
     var slots = [];
     var renderTasks = {};
     var renderedSet = {};
+    var fullRenderEnabled = $initialFullMode;
+    var fullRenderRunId = 0;
+    var initialRestoreDone = false;
+    var manualJumpUntil = 0;
+    var lastNotifiedPage = -1;
+    var scrollRaf = null;
+    var topbarEl = document.getElementById('topbar');
 
-    function updateStatus() {
+    function updateStatus(extra) {
       if (totalPages > 0) {
-        status.textContent = 'Page ' + currentPage + ' / ' + totalPages + '  •  $safeSize';
+        var base = 'Page ' + currentPage + ' / ' + totalPages + '  •  $safeSize';
+        status.textContent = extra ? (base + '  •  ' + extra) : base;
       }
     }
+
+    function notifyNativePage(pageNum) {
+      if (!initialRestoreDone || !totalPages) return;
+      var p = Math.max(1, Math.min(totalPages, Math.floor(pageNum)));
+      if (p === lastNotifiedPage) return;
+      lastNotifiedPage = p;
+      try {
+        if (window.StudyTvPdfBridge && typeof window.StudyTvPdfBridge.onPageChanged === 'function') {
+          window.StudyTvPdfBridge.onPageChanged(p, totalPages);
+        }
+      } catch (_) {}
+    }
+
+    function setActivePage(pageNum, shouldNotify) {
+      if (!totalPages) return;
+      var clamped = Math.max(1, Math.min(totalPages, Math.floor(pageNum)));
+      if (clamped !== currentPage) {
+        currentPage = clamped;
+        updateStatus();
+      }
+      if (shouldNotify) {
+        notifyNativePage(clamped);
+      }
+    }
+
+    function computeVisiblePage() {
+      if (!slots.length) return currentPage;
+      var topEdge = (topbarEl ? topbarEl.getBoundingClientRect().bottom : 0) + 12;
+      var bestPage = currentPage;
+      var bestDist = Infinity;
+      for (var i = 0; i < slots.length; i++) {
+        var r = slots[i].getBoundingClientRect();
+        if (r.bottom <= topEdge) continue;
+        if (r.top <= topEdge && r.bottom > topEdge) {
+          return i + 1;
+        }
+        var d = Math.abs(r.top - topEdge);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPage = i + 1;
+        }
+        if (r.top > window.innerHeight + 100) break;
+      }
+      return bestPage;
+    }
+
+    function scrollToPageInstant(pageNum) {
+      var el = slots[pageNum - 1];
+      if (!el) return;
+      var topOffset = topbarEl ? (topbarEl.offsetHeight + 8) : 64;
+      var targetY = Math.max(0, el.offsetTop - topOffset);
+      try {
+        window.scrollTo({ top: targetY, behavior: 'auto' });
+      } catch (_) {
+        window.scrollTo(0, targetY);
+      }
+    }
+
+    async function renderAllPagesLoop(runId) {
+      if (!pdfDoc) return;
+      var start = Math.max(1, Math.min(totalPages, currentPage));
+      for (var p = start; p <= totalPages; p++) {
+        if (!fullRenderEnabled || runId !== fullRenderRunId) return;
+        if (!renderedSet[p]) {
+          updateStatus('Rendering ' + p + '/' + totalPages);
+          await renderSlot(p);
+        }
+      }
+      for (var q = start - 1; q >= 1; q--) {
+        if (!fullRenderEnabled || runId !== fullRenderRunId) return;
+        if (!renderedSet[q]) {
+          updateStatus('Rendering ' + q + '/' + totalPages);
+          await renderSlot(q);
+        }
+      }
+      if (fullRenderEnabled && runId === fullRenderRunId) {
+        updateStatus('Full PDF ready');
+      }
+    }
+
+    window.setFullRenderMode = function(enabled) {
+      var next = !!enabled;
+      if (fullRenderEnabled === next && !next) return;
+      fullRenderEnabled = next;
+      fullRenderRunId += 1;
+      if (!pdfDoc) return;
+      if (fullRenderEnabled) {
+        renderAllPagesLoop(fullRenderRunId);
+      } else {
+        recycleFarPages(currentPage);
+        updateStatus('Lazy');
+      }
+    };
 
     function jumpTo(pageNum) {
       if (!totalPages) return;
       var target = Math.max(1, Math.min(totalPages, pageNum));
-      currentPage = target;
-      updateStatus();
+      var dist = Math.abs(target - currentPage);
+      manualJumpUntil = Date.now() + 550;
+      setActivePage(target, true);
       var el = slots[target - 1];
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (el) {
+        if (dist > 3) {
+          scrollToPageInstant(target);
+        } else {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+      renderSlot(target);
+      if (target + 1 <= totalPages) renderSlot(target + 1);
+      recycleFarPages(target);
     }
 
     prevBtn.addEventListener('click', function() { jumpTo(currentPage - 1); });
     nextBtn.addEventListener('click', function() { jumpTo(currentPage + 1); });
+
+    function onScrollCheck() {
+      if (!initialRestoreDone || !totalPages) return;
+      if (Date.now() < manualJumpUntil) return;
+      var visible = computeVisiblePage();
+      setActivePage(visible, true);
+    }
+
+    window.addEventListener('scroll', function() {
+      if (scrollRaf !== null) return;
+      scrollRaf = window.requestAnimationFrame(function() {
+        scrollRaf = null;
+        onScrollCheck();
+      });
+    }, { passive: true });
+
+    document.addEventListener('visibilitychange', function() {
+      if (document.visibilityState === 'hidden' && initialRestoreDone) {
+        onScrollCheck();
+        notifyNativePage(currentPage);
+      }
+    });
+    window.addEventListener('pagehide', function() {
+      if (initialRestoreDone) {
+        onScrollCheck();
+        notifyNativePage(currentPage);
+      }
+    });
 
     async function renderSlot(pageNum) {
       if (!pdfDoc || renderedSet[pageNum] || renderTasks[pageNum]) return;
@@ -1463,6 +1766,7 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
     }
 
     function recycleFarPages(centerPage) {
+      if (fullRenderEnabled) return;
       // Keep at most ~5 rendered canvases in memory so 100 MB+ scanned books stay smooth on low-RAM TVs
       var keepDistance = 2;
       for (var p = 1; p <= totalPages; p++) {
@@ -1620,24 +1924,51 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
         slots.push(slot);
       }
 
+      var startPage = Math.max(1, Math.min(totalPages, requestedStartPage));
+      currentPage = startPage;
       updateStatus();
+
+      if (startPage > 1) {
+        scrollToPageInstant(startPage);
+      }
 
       var observer = new IntersectionObserver(function(entries) {
         entries.forEach(function(entry) {
           if (entry.isIntersecting) {
             var p = parseInt(entry.target.dataset.page, 10);
-            currentPage = p;
-            updateStatus();
+            if (!initialRestoreDone) return;
             renderSlot(p);
             if (p + 1 <= totalPages) renderSlot(p + 1);
-            recycleFarPages(p);
+            recycleFarPages(currentPage);
           }
         });
       }, { rootMargin: '700px 0px' });
 
       slots.forEach(function(s) { observer.observe(s); });
-      await renderSlot(1);
-      if (totalPages >= 2) renderSlot(2);
+      await renderSlot(startPage);
+      if (startPage > 1) {
+        scrollToPageInstant(startPage);
+        window.requestAnimationFrame(function() {
+          if (!initialRestoreDone) scrollToPageInstant(startPage);
+        });
+      }
+      if (startPage + 1 <= totalPages) renderSlot(startPage + 1);
+      if (startPage - 1 >= 1) renderSlot(startPage - 1);
+
+      setTimeout(function() {
+        if (startPage > 1 && !initialRestoreDone) {
+          scrollToPageInstant(startPage);
+        }
+        initialRestoreDone = true;
+        currentPage = startPage;
+        updateStatus();
+        notifyNativePage(startPage);
+      }, 300);
+
+      if (fullRenderEnabled) {
+        fullRenderRunId += 1;
+        renderAllPagesLoop(fullRenderRunId);
+      }
     } catch (e) {
       status.textContent = 'Could not render PDF: ' + (e && e.message ? e.message : e);
     }

@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import coil.Coil
 import com.example.StudyTvApplication
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.HistoryEntity
@@ -57,6 +58,7 @@ enum class PdfReadingMode {
     LIGHT,
     NIGHT,
     SEPIA,
+    BLACK_WHITE,
 }
 
 data class BrowserUiState(
@@ -102,6 +104,7 @@ sealed interface PdfViewerUiState {
         val remoteUrl: String?,
         val reason: String,
         val readingMode: PdfReadingMode = PdfReadingMode.LIGHT,
+        val fullRenderMode: Boolean = false,
     ) : PdfViewerUiState
 
     data class Error(val message: String, val retryUrl: String? = null) : PdfViewerUiState
@@ -581,7 +584,16 @@ class StudyTvViewModel(
             }
             val openResult = pdfController.open(sourceUri)
             openResult.onSuccess { result ->
+                val canonicalSource = if (!sourceUri.startsWith("content://")) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { File(sourceUri).canonicalPath }.getOrNull()
+                    }
+                } else {
+                    null
+                }
                 val existing = repository.findPdfBySource(sourceUri)
+                    ?: canonicalSource?.takeIf { it != sourceUri }?.let { repository.findPdfBySource(it) }
+                    ?: remoteUrl?.let { repository.findPdfByRemoteUrl(it) }
                 when (result) {
                     is PdfOpenResult.NativeReady -> {
                         val totalPages = result.pageCount
@@ -612,6 +624,12 @@ class StudyTvViewModel(
                     }
 
                     is PdfOpenResult.FallbackRequired -> {
+                        val savedTotal = existing?.totalPages ?: 0
+                        val resumePage = if (savedTotal > 0) {
+                            (existing?.lastPage ?: 0).coerceIn(0, savedTotal - 1)
+                        } else {
+                            (existing?.lastPage ?: 0).coerceAtLeast(0)
+                        }
                         val record = PdfNoteEntity(
                             id = existing?.id ?: 0,
                             title = existing?.title ?: title,
@@ -619,14 +637,20 @@ class StudyTvViewModel(
                             remoteUrl = existing?.remoteUrl ?: remoteUrl,
                             isInternalFile = existing?.isInternalFile ?: isInternalFile,
                             fileSizeBytes = if (result.fileSizeBytes > 0L) result.fileSizeBytes else sizeBytes,
-                            lastPage = existing?.lastPage ?: 0,
-                            totalPages = existing?.totalPages ?: 0,
+                            lastPage = resumePage,
+                            totalPages = savedTotal,
                             zoomLevel = existing?.zoomLevel ?: 1.0f,
                             lastOpenedAt = System.currentTimeMillis(),
                         )
                         val id = repository.upsertPdfNote(record)
                         val savedNote = if (record.id == 0L) record.copy(id = id) else record
-                        postMessage("Opened in Compatibility PDF Reader")
+                        postMessage(
+                            if (resumePage > 0) {
+                                "Resumed at Page ${resumePage + 1}"
+                            } else {
+                                "Opened in Compatibility PDF Reader"
+                            },
+                        )
                         _pdfState.value = PdfViewerUiState.WebFallback(
                             note = savedNote,
                             localFilePath = result.localFilePath,
@@ -648,8 +672,28 @@ class StudyTvViewModel(
         val current = _pdfState.value as? PdfViewerUiState.Ready ?: return
         val clamped = pageIndex.coerceIn(0, (current.totalPages - 1).coerceAtLeast(0))
         if (clamped == current.currentPage) return
-        _pdfState.value = current.copy(currentPage = clamped)
+        _pdfState.value = current.copy(
+            note = current.note.copy(lastPage = clamped),
+            currentPage = clamped,
+        )
         persistPdfProgress(current.note.sourceUri, clamped, current.totalPages, current.zoomLevel)
+    }
+
+    fun updateFallbackPdfProgress(pageIndexZeroBased: Int, totalPages: Int) {
+        val current = _pdfState.value as? PdfViewerUiState.WebFallback ?: return
+        val safeTotal = if (totalPages > 0) totalPages else current.note.totalPages
+        val clamped = if (safeTotal > 0) {
+            pageIndexZeroBased.coerceIn(0, safeTotal - 1)
+        } else {
+            pageIndexZeroBased.coerceAtLeast(0)
+        }
+        if (clamped == current.note.lastPage && safeTotal == current.note.totalPages) return
+        val updatedNote = current.note.copy(
+            lastPage = clamped,
+            totalPages = safeTotal,
+        )
+        _pdfState.value = current.copy(note = updatedNote)
+        persistPdfProgress(updatedNote.sourceUri, clamped, safeTotal, updatedNote.zoomLevel)
     }
 
     fun nextPdfPage() {
@@ -675,25 +719,41 @@ class StudyTvViewModel(
     }
 
     fun cyclePdfReadingMode() {
+        fun nextMode(current: PdfReadingMode): PdfReadingMode = when (current) {
+            PdfReadingMode.LIGHT -> PdfReadingMode.NIGHT
+            PdfReadingMode.NIGHT -> PdfReadingMode.SEPIA
+            PdfReadingMode.SEPIA -> PdfReadingMode.BLACK_WHITE
+            PdfReadingMode.BLACK_WHITE -> PdfReadingMode.LIGHT
+        }
+        fun labelFor(mode: PdfReadingMode): String = when (mode) {
+            PdfReadingMode.LIGHT -> "Light Mode"
+            PdfReadingMode.NIGHT -> "Night Mode"
+            PdfReadingMode.SEPIA -> "Sepia Mode"
+            PdfReadingMode.BLACK_WHITE -> "Black & White Mode"
+        }
         when (val current = _pdfState.value) {
             is PdfViewerUiState.Ready -> {
-                val next = when (current.readingMode) {
-                    PdfReadingMode.LIGHT -> PdfReadingMode.NIGHT
-                    PdfReadingMode.NIGHT -> PdfReadingMode.SEPIA
-                    PdfReadingMode.SEPIA -> PdfReadingMode.LIGHT
-                }
+                val next = nextMode(current.readingMode)
                 _pdfState.value = current.copy(readingMode = next)
+                postMessage(labelFor(next))
             }
             is PdfViewerUiState.WebFallback -> {
-                val next = when (current.readingMode) {
-                    PdfReadingMode.LIGHT -> PdfReadingMode.NIGHT
-                    PdfReadingMode.NIGHT -> PdfReadingMode.SEPIA
-                    PdfReadingMode.SEPIA -> PdfReadingMode.LIGHT
-                }
+                val next = nextMode(current.readingMode)
                 _pdfState.value = current.copy(readingMode = next)
+                postMessage(labelFor(next))
             }
             else -> Unit
         }
+    }
+
+    fun togglePdfFullRenderMode() {
+        val current = _pdfState.value as? PdfViewerUiState.WebFallback ?: return
+        val next = !current.fullRenderMode
+        _pdfState.value = current.copy(fullRenderMode = next)
+        postMessage(
+            if (next) "Full PDF rendering on — loading all pages"
+            else "Lazy page-by-page mode on — saves memory",
+        )
     }
 
     fun togglePdfThumbnails() {
@@ -909,9 +969,66 @@ class StudyTvViewModel(
         return name to size
     }
 
+    /**
+     * Releases all heavy in-memory resources (PDF renderer, PDF.js/WebView sessions,
+     * thumbnail bitmaps, Coil decoded image cache) when the user leaves the app.
+     * Saved bookmarks, history, downloaded PDFs, and reading progress stay intact in Room.
+     */
+    fun releaseAllMemoryForLeave() {
+        // Flush the latest reading position to Room before tearing down the PDF session
+        when (val active = _pdfState.value) {
+            is PdfViewerUiState.Ready -> {
+                persistPdfProgress(
+                    sourceUri = active.note.sourceUri,
+                    page = active.currentPage,
+                    total = active.totalPages,
+                    zoom = active.zoomLevel,
+                )
+            }
+            is PdfViewerUiState.WebFallback -> {
+                persistPdfProgress(
+                    sourceUri = active.note.sourceUri,
+                    page = active.note.lastPage,
+                    total = active.note.totalPages,
+                    zoom = active.note.zoomLevel,
+                )
+            }
+            else -> Unit
+        }
+        downloadJob?.cancel()
+        downloadJob = null
+        pdfController.close()
+        _pdfState.value = PdfViewerUiState.Idle
+        _browserState.update {
+            BrowserUiState(
+                currentUrl = settings.value.homeUrl,
+                isDesktopMode = settings.value.desktopModeDefault,
+                hasActiveSession = false,
+            )
+        }
+        screenBackStack.clear()
+        _screen.value = AppScreen.HOME
+        runCatching {
+            Coil.imageLoader(getApplication()).memoryCache?.clear()
+        }
+        runCatching {
+            Runtime.getRuntime().gc()
+        }
+    }
+
+    fun trimMemoryOnly() {
+        pdfController.evictThumbnails()
+        runCatching {
+            Coil.imageLoader(getApplication()).memoryCache?.clear()
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         pdfController.close()
+        runCatching {
+            Coil.imageLoader(getApplication()).memoryCache?.clear()
+        }
     }
 
     companion object {

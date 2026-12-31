@@ -406,6 +406,10 @@ class PdfDocumentController(
         currentLocalFilePath = null
     }
 
+    fun evictThumbnails() {
+        runCatching { thumbCache.evictAll() }
+    }
+
     override fun close() {
         runCatching { renderer?.close() }
         runCatching { descriptor?.close() }

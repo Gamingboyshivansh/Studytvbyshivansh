@@ -42,6 +42,10 @@
     <string name="reading_mode_normal">Light</string>
     <string name="reading_mode_dark">Night</string>
     <string name="reading_mode_sepia">Sepia</string>
+    <string name="reading_mode_bw">B&amp;W</string>
+    <string name="pdf_render_lazy">Lazy</string>
+    <string name="pdf_render_full">Full</string>
+    <string name="cd_toggle_render_mode">Toggle between lazy page-by-page and full PDF rendering</string>
     <string name="cd_back">Go back</string>
     <string name="cd_forward">Go forward</string>
     <string name="cd_reload">Reload page</string>

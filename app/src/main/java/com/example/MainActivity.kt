@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
@@ -42,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import coil.Coil
 import com.example.data.repository.UrlUtils
 import com.example.ui.components.AddBookmarkDialog
 import com.example.ui.components.LocalPdfManagerDialog
@@ -59,6 +61,10 @@ import com.example.ui.state.StudyTvViewModel
 import com.example.ui.theme.StudyTvTheme
 
 class MainActivity : ComponentActivity() {
+    private var viewModelRef: StudyTvViewModel? = null
+    @Volatile
+    private var suppressAutoClearOnce: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -70,6 +76,15 @@ class MainActivity : ComponentActivity() {
             StudyTvTheme {
                 val vm: StudyTvViewModel = viewModel(factory = StudyTvViewModel.factory(app))
                 val settings by vm.settings.collectAsStateWithLifecycle()
+
+                DisposableEffect(vm) {
+                    viewModelRef = vm
+                    onDispose {
+                        if (viewModelRef === vm) {
+                            viewModelRef = null
+                        }
+                    }
+                }
 
                 // Keep Fire Stick TV screen awake while watching lectures / reading notes
                 DisposableEffect(settings.keepScreenOn) {
@@ -101,14 +116,47 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                StudyTvRootApp(viewModel = vm)
+                StudyTvRootApp(
+                    viewModel = vm,
+                    onBeforeExternalLaunch = { suppressAutoClearOnce = true },
+                    onExternalLaunchFailed = { suppressAutoClearOnce = false },
+                )
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        suppressAutoClearOnce = false
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !suppressAutoClearOnce) {
+            viewModelRef?.releaseAllMemoryForLeave()
+            runCatching {
+                Coil.imageLoader(applicationContext).memoryCache?.clear()
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            viewModelRef?.trimMemoryOnly()
         }
     }
 }
 
 @Composable
-private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
+private fun StudyTvRootApp(
+    viewModel: StudyTvViewModel,
+    onBeforeExternalLaunch: () -> Unit,
+    onExternalLaunchFailed: () -> Unit,
+) {
     val screen by viewModel.screen.collectAsStateWithLifecycle()
     val libraryTab by viewModel.libraryTab.collectAsStateWithLifecycle()
     val browserState by viewModel.browserState.collectAsStateWithLifecycle()
@@ -284,12 +332,17 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                                         onZoomChange = viewModel::setPdfZoom,
                                         onRotate = viewModel::rotatePdf,
                                         onCycleReadingMode = viewModel::cyclePdfReadingMode,
+                                        onToggleFullRender = viewModel::togglePdfFullRenderMode,
                                         onToggleThumbnails = viewModel::togglePdfThumbnails,
                                         onToggleSplit = viewModel::toggleSplitView,
                                         onRetryRemote = {
                                             viewModel.openRemotePdf(it, switchToSplitIfActive = true)
                                         },
-                                        onOpenWithExternal = viewModel::openPdfWithExternalApp,
+                                        onOpenWithExternal = { uri, title ->
+                                            onBeforeExternalLaunch()
+                                            viewModel.openPdfWithExternalApp(uri, title)
+                                        },
+                                        onFallbackPageChanged = viewModel::updateFallbackPdfProgress,
                                         modifier = paneModifier,
                                     )
                                 }
@@ -343,10 +396,15 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                                     onZoomChange = viewModel::setPdfZoom,
                                     onRotate = viewModel::rotatePdf,
                                     onCycleReadingMode = viewModel::cyclePdfReadingMode,
+                                    onToggleFullRender = viewModel::togglePdfFullRenderMode,
                                     onToggleThumbnails = viewModel::togglePdfThumbnails,
                                     onToggleSplit = viewModel::toggleSplitView,
                                     onRetryRemote = { viewModel.openRemotePdf(it) },
-                                    onOpenWithExternal = viewModel::openPdfWithExternalApp,
+                                    onOpenWithExternal = { uri, title ->
+                                        onBeforeExternalLaunch()
+                                        viewModel.openPdfWithExternalApp(uri, title)
+                                    },
+                                    onFallbackPageChanged = viewModel::updateFallbackPdfProgress,
                                 )
                             }
 
@@ -433,17 +491,28 @@ private fun StudyTvRootApp(viewModel: StudyTvViewModel) {
                 viewModel.openFileManagerEntry(entry)
             },
             onAddFolder = {
+                onBeforeExternalLaunch()
                 runCatching { openFolderTreeLauncher.launch(null) }
-                    .onFailure { viewModel.postMessage("Folder picker is unavailable on this device.") }
+                    .onFailure {
+                        onExternalLaunchFailed()
+                        viewModel.postMessage("Folder picker is unavailable on this device.")
+                    }
             },
             onRemoveLinkedFolder = { uri -> viewModel.removeLinkedFolderUri(uri) },
             onOpenSystemPicker = {
+                onBeforeExternalLaunch()
                 runCatching { openPdfLauncher.launch(arrayOf("application/pdf")) }
-                    .onFailure { viewModel.postMessage("System file picker is unavailable on this device.") }
+                    .onFailure {
+                        onExternalLaunchFailed()
+                        viewModel.postMessage("System file picker is unavailable on this device.")
+                    }
             },
             onOpenPdfUrlDialog = { showOpenPdfUrlDialog = true },
             onDeleteInternalPdf = { entry -> viewModel.deleteInternalFileEntry(entry) },
-            onOpenWithExternal = { entry -> viewModel.openPdfWithExternalApp(entry.pathOrUri, entry.name) },
+            onOpenWithExternal = { entry ->
+                onBeforeExternalLaunch()
+                viewModel.openPdfWithExternalApp(entry.pathOrUri, entry.name)
+            },
         )
     }
 }
