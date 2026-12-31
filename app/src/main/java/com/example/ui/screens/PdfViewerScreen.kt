@@ -3,8 +3,10 @@ package com.example.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Build
+import android.util.Base64
 import android.view.KeyEvent
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -900,9 +902,9 @@ private fun PdfWebFallbackPane(
     var usePdfJsLocal by remember(state.localFilePath, state.remoteUrl) {
         mutableStateOf(state.localFilePath.isNotBlank() || state.remoteUrl.isNullOrBlank())
     }
-    // Unique unguessable token per opened file so shouldInterceptRequest serves only this one file
+    // Unique unguessable token per opened file; same-origin avoids CORS/preflight issues on Fire OS WebView
     val sessionToken = remember(state.localFilePath) { UUID.randomUUID().toString() }
-    val virtualPdfUrl = remember(sessionToken) { "https://studytv-local.invalid/pdf/$sessionToken.pdf" }
+    val virtualPdfUrl = remember(sessionToken) { "https://cdnjs.cloudflare.com/__studytv_pdf__/$sessionToken.pdf" }
 
     val filterCss = remember(state.readingMode) {
         when (state.readingMode) {
@@ -1043,6 +1045,11 @@ private fun PdfWebFallbackPane(
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
+                        val rangeBridge = if (state.localFilePath.isNotBlank()) {
+                            PdfRangeBridge(state.localFilePath)
+                        } else {
+                            null
+                        }
                         WebView(ctx).apply {
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1064,25 +1071,22 @@ private fun PdfWebFallbackPane(
                                 allowContentAccess = false
                                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             }
+                            if (rangeBridge != null && usePdfJsLocal) {
+                                addJavascriptInterface(rangeBridge, "StudyTvPdfBridge")
+                                tag = rangeBridge
+                            }
                             webViewClient = object : WebViewClient() {
                                 override fun shouldInterceptRequest(
                                     view: WebView?,
                                     request: WebResourceRequest?,
                                 ): WebResourceResponse? {
                                     val reqUrl = request?.url ?: return null
-                                    if (!reqUrl.host.equals("studytv-local.invalid", ignoreCase = true)) {
+                                    val expectedPath = "/__studytv_pdf__/$sessionToken.pdf"
+                                    if (!reqUrl.host.equals("cdnjs.cloudflare.com", ignoreCase = true) ||
+                                        !reqUrl.scheme.equals("https", ignoreCase = true) ||
+                                        reqUrl.path != expectedPath
+                                    ) {
                                         return null
-                                    }
-                                    val expectedPath = "/pdf/$sessionToken.pdf"
-                                    if (!reqUrl.scheme.equals("https", ignoreCase = true) || reqUrl.path != expectedPath) {
-                                        return WebResourceResponse(
-                                            "text/plain",
-                                            "UTF-8",
-                                            404,
-                                            "Not Found",
-                                            mapOf("Cache-Control" to "no-store"),
-                                            ByteArrayInputStream(ByteArray(0)),
-                                        )
                                     }
                                     return serveLocalPdfWithRange(
                                         filePath = state.localFilePath,
@@ -1123,6 +1127,9 @@ private fun PdfWebFallbackPane(
                     onRelease = { wv ->
                         if (webViewRef === wv) webViewRef = null
                         runCatching {
+                            (wv.tag as? PdfRangeBridge)?.close()
+                            wv.tag = null
+                            wv.removeJavascriptInterface("StudyTvPdfBridge")
                             wv.stopLoading()
                             wv.onPause()
                             wv.webViewClient = WebViewClient()
@@ -1321,6 +1328,53 @@ private class BoundedFileInputStream(
     }
 }
 
+/**
+ * Direct byte-range bridge bound to ONE specific local PDF file for Fire Stick / Fire OS WebView.
+ * Avoids fetch()/CORS/OPTIONS preflight/shouldInterceptRequest failures on Amazon System WebView
+ * while keeping allowFileAccess and allowContentAccess disabled and accepting NO file paths from JS.
+ */
+private class PdfRangeBridge(filePath: String) {
+    private val lock = Any()
+    private val file = File(filePath)
+    private var raf: RandomAccessFile? = null
+    private val cachedLength: Long = if (file.exists() && file.isFile) file.length() else 0L
+    private val maxChunkBytes = 512 * 1024 // 512 KB per bridge call
+
+    @JavascriptInterface
+    fun getLength(): Long = cachedLength
+
+    @JavascriptInterface
+    fun readRangeBase64(begin: Long, end: Long): String {
+        if (cachedLength <= 0L) return ""
+        synchronized(lock) {
+            return runCatching {
+                val safeBegin = begin.coerceIn(0L, cachedLength)
+                val safeEnd = end.coerceIn(safeBegin, cachedLength)
+                val reqLen = (safeEnd - safeBegin).coerceAtMost(maxChunkBytes.toLong()).toInt()
+                if (reqLen <= 0) return@runCatching ""
+                val reader = raf ?: RandomAccessFile(file, "r").also { raf = it }
+                val buffer = ByteArray(reqLen)
+                reader.seek(safeBegin)
+                var readTotal = 0
+                while (readTotal < reqLen) {
+                    val n = reader.read(buffer, readTotal, reqLen - readTotal)
+                    if (n <= 0) break
+                    readTotal += n
+                }
+                if (readTotal <= 0) return@runCatching ""
+                Base64.encodeToString(buffer, 0, readTotal, Base64.NO_WRAP)
+            }.getOrDefault("")
+        }
+    }
+
+    fun close() {
+        synchronized(lock) {
+            runCatching { raf?.close() }
+            raf = null
+        }
+    }
+}
+
 private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
     val safeSize = sizeLabel.replace(Regex("[^0-9A-Za-z .]"), "")
     return """
@@ -1430,18 +1484,81 @@ private fun buildLocalPdfJsHtml(pdfUrl: String, sizeLabel: String): String {
       }
     }
 
+    function decodeBridgeChunk(pos, endPos) {
+      var b64 = window.StudyTvPdfBridge.readRangeBase64(pos, endPos);
+      if (!b64 || b64.length === 0) return new Uint8Array(0);
+      var bin = atob(b64);
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+
     try {
       if (typeof pdfjsLib === 'undefined') {
         status.textContent = 'PDF reader engine needs internet once to load.';
         return;
       }
       pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-      var loadingTask = pdfjsLib.getDocument({
-        url: pdfUrl,
-        rangeChunkSize: 1048576,
-        disableAutoFetch: true,
-        disableStream: true,
-      });
+      var loadingTask;
+      var hasBridge = (window.StudyTvPdfBridge && typeof window.StudyTvPdfBridge.getLength === 'function');
+      if (hasBridge) {
+        var fileLen = Number(window.StudyTvPdfBridge.getLength());
+        if (fileLen > 0 && fileLen <= 524288) {
+          // Small PDF: load in one direct bridge read (zero fetch)
+          loadingTask = pdfjsLib.getDocument({ data: decodeBridgeChunk(0, fileLen) });
+        } else if (fileLen > 524288 && typeof pdfjsLib.PDFDataRangeTransport === 'function') {
+          // Large PDF (up to 1 GB+): stream 512 KB slices directly via native RandomAccessFile bridge
+          class StudyTvRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+            constructor(length) {
+              super(length, null);
+              this._fileLength = length;
+            }
+            requestDataRange(begin, end) {
+              var self = this;
+              var start = Math.max(0, Math.floor(begin));
+              var limit = Math.min(self._fileLength, Math.floor(end));
+              var sliceSize = 524288;
+              function pump(pos) {
+                if (pos >= limit) return;
+                var nextEnd = Math.min(limit, pos + sliceSize);
+                setTimeout(function() {
+                  try {
+                    var bytes = decodeBridgeChunk(pos, nextEnd);
+                    if (bytes.length === 0) return;
+                    self.onDataRange(pos, bytes);
+                    pump(pos + bytes.length);
+                  } catch (err) {
+                    status.textContent = 'Could not read PDF bytes: ' + (err && err.message ? err.message : err);
+                  }
+                }, 0);
+              }
+              pump(start);
+            }
+          }
+          var transport = new StudyTvRangeTransport(fileLen);
+          loadingTask = pdfjsLib.getDocument({
+            length: fileLen,
+            range: transport,
+            rangeChunkSize: 524288,
+            disableAutoFetch: true,
+            disableStream: true,
+          });
+        } else {
+          loadingTask = pdfjsLib.getDocument({
+            url: pdfUrl,
+            rangeChunkSize: 524288,
+            disableAutoFetch: true,
+            disableStream: true,
+          });
+        }
+      } else {
+        loadingTask = pdfjsLib.getDocument({
+          url: pdfUrl,
+          rangeChunkSize: 524288,
+          disableAutoFetch: true,
+          disableStream: true,
+        });
+      }
       pdfDoc = await loadingTask.promise;
       totalPages = pdfDoc.numPages;
 
