@@ -1,14 +1,20 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -17,6 +23,9 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ProgressBar
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -102,6 +111,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -153,9 +164,102 @@ fun StudyWebBrowserPane(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var customVideoView by remember { mutableStateOf<View?>(null) }
+    var customViewContainer by remember { mutableStateOf<FrameLayout?>(null) }
     var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+    fun exitFullscreenVideo(notifyCallback: Boolean) {
+        val container = customViewContainer
+        val video = customVideoView
+        val cb = customViewCallback
+        customViewContainer = null
+        customVideoView = null
+        customViewCallback = null
+
+        runCatching {
+            if (video != null) {
+                (video.parent as? ViewGroup)?.removeView(video)
+            }
+            if (container != null) {
+                container.removeAllViews()
+                (container.parent as? ViewGroup)?.removeView(container)
+            }
+        }
+        activity?.window?.let { win ->
+            WindowInsetsControllerCompat(win, win.decorView).show(WindowInsetsCompat.Type.systemBars())
+        }
+        if (notifyCallback) {
+            runCatching { cb?.onCustomViewHidden() }
+        }
+        onFullscreenChanged(false)
+    }
+
+    fun enterFullscreenVideo(view: View, callback: WebChromeClient.CustomViewCallback?) {
+        if (customVideoView != null) {
+            exitFullscreenVideo(notifyCallback = true)
+        }
+        customVideoView = view
+        customViewCallback = callback
+
+        val hostActivity = activity
+        val decor = hostActivity?.window?.decorView as? ViewGroup
+        if (hostActivity != null && decor != null) {
+            val density = hostActivity.resources.displayMetrics.density
+            val container = FrameLayout(hostActivity).apply {
+                setBackgroundColor(android.graphics.Color.BLACK)
+                isFocusable = true
+                isFocusableInTouchMode = true
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                setOnKeyListener { _, keyCode, event ->
+                    if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                        exitFullscreenVideo(notifyCallback = true)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            (view.parent as? ViewGroup)?.removeView(view)
+            container.addView(
+                view,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER,
+                ),
+            )
+            val exitSizePx = (48 * density).toInt()
+            val exitMarginPx = (16 * density).toInt()
+            val exitButton = ImageButton(hostActivity).apply {
+                setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+                setColorFilter(android.graphics.Color.WHITE)
+                contentDescription = hostActivity.getString(R.string.cd_fullscreen)
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(android.graphics.Color.argb(150, 0, 0, 0))
+                }
+                setOnClickListener { exitFullscreenVideo(notifyCallback = true) }
+                layoutParams = FrameLayout.LayoutParams(exitSizePx, exitSizePx, Gravity.TOP or Gravity.END).apply {
+                    setMargins(exitMarginPx, exitMarginPx, exitMarginPx, exitMarginPx)
+                }
+            }
+            container.addView(exitButton)
+            decor.addView(container)
+            container.requestFocus()
+            hostActivity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            WindowInsetsControllerCompat(hostActivity.window, decor).apply {
+                systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.systemBars())
+            }
+            customViewContainer = container
+        }
+        onFullscreenChanged(true)
+    }
 
     var editingUrl by remember { mutableStateOf(false) }
     var urlDraft by remember(state.currentUrl) { mutableStateOf(state.currentUrl) }
@@ -226,10 +330,13 @@ fun StudyWebBrowserPane(
         }
     }
 
+    BackHandler(enabled = customVideoView != null) {
+        exitFullscreenVideo(notifyCallback = true)
+    }
+
     DisposableEffect(Unit) {
         onDispose {
-            customViewCallback?.onCustomViewHidden()
-            customVideoView = null
+            exitFullscreenVideo(notifyCallback = true)
         }
     }
 
@@ -577,7 +684,11 @@ fun StudyWebBrowserPane(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             )
-                            setBackgroundColor(android.graphics.Color.parseColor("#090D18"))
+                            // Transparent backing prevents TV/Fire Stick hardware video overlay holes
+                            // from being covered; the Compose container supplies the dark canvas.
+                            // Use default LAYER_TYPE_NONE with Window hardwareAccelerated=true so
+                            // SurfaceView / Widevine DRM video composites directly to the hardware plane.
+                            setBackgroundColor(android.graphics.Color.TRANSPARENT)
 
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
@@ -598,7 +709,8 @@ fun StudyWebBrowserPane(
                                 textZoom = state.textZoomPercent
                                 allowFileAccess = false
                                 allowContentAccess = false
-                                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                // Allow passive HTTPS->HTTP media streams/posters without allowing active mixed scripts
+                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                     safeBrowsingEnabled = true
                                 }
@@ -670,10 +782,7 @@ fun StudyWebBrowserPane(
                                     if (webViewRef === crashedView) {
                                         webViewRef = null
                                     }
-                                    customViewCallback?.onCustomViewHidden()
-                                    customViewCallback = null
-                                    customVideoView = null
-                                    onFullscreenChanged(false)
+                                    exitFullscreenVideo(notifyCallback = true)
 
                                     val now = SystemClock.uptimeMillis()
                                     if (now - lastCrashTimeMs > 8_000L) {
@@ -695,28 +804,46 @@ fun StudyWebBrowserPane(
 
                                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                                     if (view == null) return
-                                    customViewCallback?.onCustomViewHidden()
-                                    customVideoView = view
-                                    customViewCallback = callback
-                                    onFullscreenChanged(true)
+                                    enterFullscreenVideo(view, callback)
                                 }
 
                                 override fun onHideCustomView() {
-                                    customViewCallback?.onCustomViewHidden()
-                                    customViewCallback = null
-                                    customVideoView = null
-                                    onFullscreenChanged(false)
+                                    exitFullscreenVideo(notifyCallback = false)
                                 }
 
-                                override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
+                                override fun getDefaultVideoPoster(): Bitmap {
+                                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888).apply {
+                                        eraseColor(android.graphics.Color.parseColor("#090D18"))
+                                    }
+                                }
+
+                                override fun getVideoLoadingProgressView(): View {
+                                    return FrameLayout(context).apply {
+                                        setBackgroundColor(android.graphics.Color.BLACK)
+                                        addView(
+                                            ProgressBar(context),
+                                            FrameLayout.LayoutParams(
+                                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                                Gravity.CENTER,
+                                            ),
+                                        )
+                                    }
+                                }
+
+                                override fun onPermissionRequest(request: PermissionRequest?) {
                                     val req = request ?: return
                                     val allowed = req.resources.filter {
-                                        it == android.webkit.PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                                        it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
                                     }.toTypedArray()
-                                    if (allowed.isNotEmpty()) {
-                                        req.grant(allowed)
-                                    } else {
-                                        req.deny()
+                                    post {
+                                        runCatching {
+                                            if (allowed.isNotEmpty()) {
+                                                req.grant(allowed)
+                                            } else {
+                                                req.deny()
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -737,10 +864,13 @@ fun StudyWebBrowserPane(
                             }
 
                             webViewRef = this
+                            onResume()
+                            resumeTimers()
                             loadUrl(state.currentUrl)
                         }
                     },
                     onRelease = { wv ->
+                        exitFullscreenVideo(notifyCallback = true)
                         if (webViewRef === wv) webViewRef = null
                         runCatching {
                             wv.stopLoading()
@@ -871,50 +1001,57 @@ fun StudyWebBrowserPane(
                 }
             }
 
-            // True Fullscreen HTML5 Lecture Video Container
-            customVideoView?.let { videoView ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black),
-                ) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            FrameLayout(ctx).apply {
-                                (videoView.parent as? ViewGroup)?.removeView(videoView)
-                                addView(
-                                    videoView,
-                                    FrameLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ),
-                                )
-                            }
-                        },
-                    )
-                    IconButton(
-                        onClick = {
-                            customViewCallback?.onCustomViewHidden()
-                            customViewCallback = null
-                            customVideoView = null
-                            onFullscreenChanged(false)
-                        },
+            // Fallback fullscreen container only if Activity DecorView is unavailable
+            val fallbackVideo = customVideoView
+            if (fallbackVideo != null && customViewContainer == null) {
+                key(fallbackVideo) {
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(14.dp)
-                            .background(Color(0x99000000), CircleShape),
+                            .fillMaxSize()
+                            .background(Color.Black),
                     ) {
-                        Icon(
-                            Icons.Filled.Fullscreen,
-                            contentDescription = stringResource(R.string.cd_fullscreen),
-                            tint = Color.White,
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                FrameLayout(ctx).apply {
+                                    (fallbackVideo.parent as? ViewGroup)?.removeView(fallbackVideo)
+                                    addView(
+                                        fallbackVideo,
+                                        FrameLayout.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ),
+                                    )
+                                }
+                            },
                         )
+                        IconButton(
+                            onClick = { exitFullscreenVideo(notifyCallback = true) },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(14.dp)
+                                .background(Color(0x99000000), CircleShape),
+                        ) {
+                            Icon(
+                                Icons.Filled.Fullscreen,
+                                contentDescription = stringResource(R.string.cd_fullscreen),
+                                tint = Color.White,
+                            )
+                        }
                     }
                 }
             }
         }
     }
+}
+
+private fun Context.findActivity(): Activity? {
+    var ctx = this
+    while (ctx is ContextWrapper) {
+        if (ctx is Activity) return ctx
+        ctx = ctx.baseContext
+    }
+    return null
 }
 
 private fun WebView.dispatchSyntheticTap(x: Float, y: Float) {
